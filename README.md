@@ -17,7 +17,7 @@ playing, remembers where you stopped, and never changes or deletes your music fi
 entirely offline and has no accounts, streaming, plugins or themes.
 
 It is inspired by [DeaDBeeF](https://deadbeef.sourceforge.io/), but written from scratch and shares
-no code with it. This is an early version, so there may still be bugs.
+no code with it.
 
 ## Sound quality
 
