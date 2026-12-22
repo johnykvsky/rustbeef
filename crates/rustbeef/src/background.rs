@@ -69,6 +69,12 @@ impl Background {
         }
     }
 
+    /// Files from the file manager or the command line.
+    pub fn open(&self, paths: Vec<PathBuf>) {
+        let play = !self.controller().enqueue();
+        self.send(Job::Add { paths, play });
+    }
+
     pub fn show_window(&self) {
         self.window(ViewportCommand::Minimized(false));
         self.window(ViewportCommand::Focus);
@@ -134,8 +140,8 @@ fn work(background: &Weak<Background>, todo: &Receiver<Job>) {
         match job {
             Job::Add { play, .. } => {
                 let mut controller = this.controller();
-                let ids = controller.add(found.items, None);
-                if play && let Some(&first) = ids.first() {
+                let first = controller.add_new(found.items);
+                if play && let Some(first) = first {
                     controller.play(first);
                 }
             }

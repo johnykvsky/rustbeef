@@ -450,6 +450,21 @@ impl App {
             ui.separator();
             ui.weak("Uses the ReplayGain tags of the files");
         });
+        let mut skip = controller.skip_duplicates();
+        let response = ui.checkbox(&mut skip, "Skip duplicates").on_hover_text(
+            "Files that are in the playlist already are not added again.\n\
+             Only the path is compared: a copy in another folder is added.",
+        );
+        if response.clicked() {
+            controller.set_skip_duplicates(skip);
+        }
+        let mut enqueue = controller.enqueue();
+        let response = ui
+            .checkbox(&mut enqueue, "Enqueue by default")
+            .on_hover_text("Files opened from the file manager are added, but not played at once");
+        if response.clicked() {
+            controller.set_enqueue(enqueue);
+        }
         ui.separator();
         if ui.button("Keyboard shortcuts").clicked() {
             self.dialog = Some(Dialog::Shortcuts);

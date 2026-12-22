@@ -545,6 +545,44 @@ fn files_are_dropped_and_problems_told() {
 }
 
 #[test]
+fn a_file_opened_again_is_added_once_unless_wanted() {
+    let mut w = Window::new(vec![]);
+    let open = |w: &mut Window| {
+        w.background.send(Job::Add {
+            paths: vec![fixtures().join("tagged.flac")],
+            play: true,
+        });
+        w.until("read", |w| !w.background.is_busy());
+    };
+    for _ in 0..3 {
+        open(&mut w);
+    }
+    assert_eq!(w.titles().len(), 1);
+    assert!(w.controller().playing().is_some());
+    w.click("Menu");
+    w.click("Skip duplicates");
+    assert!(!w.controller().skip_duplicates());
+    open(&mut w);
+    assert_eq!(w.titles().len(), 2);
+}
+
+#[test]
+fn opened_files_are_played_or_only_added() {
+    let mut w = Window::new(vec![]);
+    w.click("Menu");
+    w.click("Enqueue by default");
+    w.background.open(vec![fixtures().join("tagged.flac")]);
+    w.until("read", |w| !w.background.is_busy());
+    assert_eq!(w.titles().len(), 1);
+    assert!(w.controller().playing().is_none());
+    w.controller().set_enqueue(false);
+    w.background.open(vec![fixtures().join("tagged.flac")]);
+    w.until("read", |w| !w.background.is_busy());
+    assert_eq!(w.titles().len(), 1);
+    assert!(w.controller().playing().is_some());
+}
+
+#[test]
 fn a_broken_list_does_not_replace_the_playlist() {
     let mut w = Window::new(songs());
     w.background.send(Job::Load("/does/not/exist.m3u".into()));

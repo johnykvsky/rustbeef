@@ -61,6 +61,9 @@ See [Bit-perfect playback](#bit-perfect-playback) for how to set it up.
 **Playlist**
 
 - Add files or whole folders, from the window, the file manager or the command line
+- A file that is in the playlist already is not added again; turn off *Menu → Skip duplicates* if you
+  want it twice. Only the path of the file is compared, not its content or tags: a copy of the same
+  song in another folder is added as another track
 - Select several tracks, drag them to another place, or sort them by title, artist, album and more
 - Find tracks as you type
 - Open and save M3U and M3U8 playlists
@@ -106,8 +109,8 @@ Start it from the menu, or with files, folders, cue sheets or playlists:
 rustbeef ~/Music/some-album
 ```
 
-They are added to the playlist, and the first of them is played. If rustbeef is running already,
-the open window takes them.
+They are added to the playlist, and the first of them is played. With *Menu → Enqueue by default*
+they are only added. If rustbeef is running already, the open window takes them.
 
 | Key                         | What it does                          |
 |-----------------------------|---------------------------------------|

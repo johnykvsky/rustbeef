@@ -19,13 +19,14 @@ use std::sync::Arc;
 
 use rustbeef_core::{Controller, Player, Store};
 
-use background::{Background, Job};
+use background::Background;
 use instance::Instance;
 
 const USAGE: &str = "\
 Usage: rustbeef [FILE | FOLDER]...
 
-Adds music, cue sheets and M3U lists to the playlist and plays them.
+Adds music, cue sheets and M3U lists to the playlist and plays them
+(or only adds them, with Menu > Enqueue by default).
 Without any, goes on with the last playlist.
 
   -h, --help       show this
@@ -98,7 +99,7 @@ fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             let controller = Controller::new(Player::new(), store);
             let background = Background::start(controller, cc.egui_ctx.clone());
             if !paths.is_empty() {
-                background.send(Job::Add { paths, play: true });
+                background.open(paths);
             }
             mpris::start(&background);
             let weak = Arc::downgrade(&background);
@@ -107,7 +108,7 @@ fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                     return false;
                 };
                 if !paths.is_empty() {
-                    background.send(Job::Add { paths, play: true });
+                    background.open(paths);
                 }
                 background.show_window();
                 true

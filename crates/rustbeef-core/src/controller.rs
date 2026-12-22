@@ -1,7 +1,7 @@
 //! The playlist and the player together: everything a user interface needs.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::ReplayGainMode;
@@ -30,6 +30,8 @@ pub struct Controller {
     volume: f32,
     device: Option<String>,
     replay_gain: ReplayGainMode,
+    skip_duplicates: bool,
+    enqueue: bool,
     store: Option<Store>,
     saved_state: Option<State>,
     saved_at: Instant,
@@ -55,6 +57,8 @@ impl Controller {
             volume: 1.0,
             device: None,
             replay_gain: state.replay_gain,
+            skip_duplicates: state.skip_duplicates,
+            enqueue: state.enqueue,
             store,
             saved_state: None,
             saved_at: Instant::now(),
@@ -282,6 +286,24 @@ impl Controller {
         }
     }
 
+    pub fn skip_duplicates(&self) -> bool {
+        self.skip_duplicates
+    }
+
+    /// Only for what is added from now on.
+    pub fn set_skip_duplicates(&mut self, skip: bool) {
+        self.skip_duplicates = skip;
+    }
+
+    /// Files that are opened from outside are only added, not played.
+    pub fn enqueue(&self) -> bool {
+        self.enqueue
+    }
+
+    pub fn set_enqueue(&mut self, enqueue: bool) {
+        self.enqueue = enqueue;
+    }
+
     pub fn set_repeat(&mut self, repeat: Repeat) {
         self.playlist.set_repeat(repeat);
         self.update_next();
@@ -297,6 +319,31 @@ impl Controller {
         let ids = self.playlist.insert(items, at);
         self.changed();
         ids
+    }
+
+    /// Adds items at the end, but none twice if duplicates are skipped. Returns the id of the
+    /// first one, which may have been in the playlist before.
+    pub fn add_new(&mut self, mut items: Vec<Item>) -> Option<u64> {
+        if !self.skip_duplicates {
+            return self.add(items, None).first().copied();
+        }
+        let mut known = Known::default();
+        for item in self.playlist.items() {
+            known.insert(item);
+        }
+        let there = items.first().and_then(|item| known.find(item));
+        items.retain(|item| {
+            let new = known.find(item).is_none();
+            if new {
+                known.insert(item);
+            }
+            new
+        });
+        if items.is_empty() {
+            return there;
+        }
+        let ids = self.add(items, None);
+        there.or(ids.first().copied())
     }
 
     /// The music goes on, even if its track is removed.
@@ -351,6 +398,8 @@ impl Controller {
             shuffle: self.playlist.shuffle(),
             device: self.device.clone(),
             replay_gain: self.replay_gain,
+            skip_duplicates: self.skip_duplicates,
+            enqueue: self.enqueue,
         };
         let mut result = Ok(());
         if self.playlist_changed {
@@ -366,6 +415,44 @@ impl Controller {
             self.messages
                 .push(format!("The playlist could not be saved: {e}"));
         }
+    }
+}
+
+/// A file, and the part of it that is played: the tracks of a cue sheet can share one file.
+type Place = (PathBuf, u64, Option<u64>);
+
+/// Tracks by their place. A copy of a file in another folder is another track.
+#[derive(Default)]
+struct Known {
+    places: HashMap<Place, u64>,
+    /// The real folders, because asking the disk for every file would take long.
+    folders: HashMap<PathBuf, PathBuf>,
+}
+
+impl Known {
+    fn insert(&mut self, item: &Item) {
+        let place = self.place(item);
+        self.places.entry(place).or_insert(item.id);
+    }
+
+    fn find(&mut self, item: &Item) -> Option<u64> {
+        let place = self.place(item);
+        self.places.get(&place).copied()
+    }
+
+    /// The same for a folder that was reached in another way.
+    fn place(&mut self, item: &Item) -> Place {
+        let path = match (item.path.parent(), item.path.file_name()) {
+            (Some(folder), Some(name)) => {
+                if !self.folders.contains_key(folder) {
+                    let real = folder.canonicalize().unwrap_or_else(|_| folder.to_owned());
+                    self.folders.insert(folder.to_owned(), real);
+                }
+                self.folders[folder].join(name)
+            }
+            _ => item.path.clone(),
+        };
+        (path, item.start, item.end)
     }
 }
 
@@ -488,6 +575,60 @@ mod tests {
     }
 
     #[test]
+    fn the_same_track_is_added_once() {
+        let mut rig = rig(None);
+        let part = |title: &str, start| Item {
+            start,
+            ..piece(title)
+        };
+        let first = rig.controller.add_new(vec![piece("a")]).unwrap();
+        assert_eq!(rig.controller.add_new(vec![piece("a")]), Some(first));
+        // The same file by another way, and twice at once.
+        let mut other_way = piece("a");
+        other_way.path = fixture("../fixtures/full.flac");
+        let again = rig
+            .controller
+            .add_new(vec![other_way, part("b", 5), part("b", 5)]);
+        assert_eq!(again, Some(first));
+        // A new one before a known one.
+        let new = rig.controller.add_new(vec![part("c", 6), piece("a")]);
+        let titles = |rig: &Rig| -> Vec<String> {
+            let items = rig.controller.playlist().items();
+            items.iter().map(|item| item.title.clone()).collect()
+        };
+        assert_eq!(titles(&rig), ["a", "b", "c"]);
+        assert_eq!(new, Some(rig.controller.playlist().items()[2].id));
+        assert_eq!(rig.controller.add_new(vec![]), None);
+
+        rig.controller.set_skip_duplicates(false);
+        let new = rig.controller.add_new(vec![piece("a")]);
+        assert_eq!(titles(&rig), ["a", "b", "c", "a"]);
+        assert_ne!(new, Some(first));
+    }
+
+    #[test]
+    fn only_the_path_tells_what_is_a_duplicate() {
+        let dir = Dir::new("copies");
+        let copy = |folder: &str| {
+            let folder = dir.0.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("tagged.flac");
+            std::fs::copy(fixture("tagged.flac"), &path).unwrap();
+            path
+        };
+        let read = |path: &PathBuf| crate::scan(std::slice::from_ref(path)).items;
+        let (one, two) = (copy("one"), copy("two"));
+        rig(dir.store()).controller.add_new(read(&one)).unwrap();
+        // Also after a restart.
+        let mut rig = rig(dir.store());
+        let first = rig.controller.playlist().items()[0].id;
+        assert_eq!(rig.controller.add_new(read(&one)), Some(first));
+        assert_eq!(rig.controller.playlist().items().len(), 1);
+        assert_ne!(rig.controller.add_new(read(&two)), Some(first));
+        assert_eq!(rig.controller.playlist().items().len(), 2);
+    }
+
+    #[test]
     fn next_previous_and_stop() {
         let mut rig = rig(None);
         let ids = rig.controller.add(pieces(&["a", "b", "c"]), None);
@@ -578,6 +719,8 @@ mod tests {
             let mut rig = rig(dir.store());
             let ids = rig.controller.add(pieces(&["a", "b", "c"]), None);
             rig.controller.set_volume(0.3);
+            rig.controller.set_skip_duplicates(false);
+            rig.controller.set_enqueue(true);
             rig.controller.set_repeat(Repeat::All);
             rig.controller.play(ids[1]);
             rig.controller.seek(Duration::from_millis(100));
@@ -596,6 +739,8 @@ mod tests {
         );
         assert_eq!(rig.controller.playing().unwrap().title, "b");
         assert_eq!(rig.controller.volume(), 0.3);
+        assert!(!rig.controller.skip_duplicates());
+        assert!(rig.controller.enqueue());
         rig.controller.toggle();
         assert_eq!(rig.listen(3), ["b", "c", "a"]);
     }

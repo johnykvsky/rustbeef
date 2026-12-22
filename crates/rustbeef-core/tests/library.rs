@@ -317,6 +317,8 @@ fn the_session_is_restored() {
         volume: 0.5,
         repeat: Repeat::All,
         shuffle: true,
+        skip_duplicates: false,
+        enqueue: true,
     };
     store.save_playlist(&items).unwrap();
     store.save_state(&state).unwrap();

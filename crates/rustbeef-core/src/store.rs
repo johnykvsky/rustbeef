@@ -26,6 +26,10 @@ pub struct State {
     /// Opened directly, instead of using the sound server.
     pub device: Option<String>,
     pub replay_gain: ReplayGainMode,
+    /// Do not add tracks that are in the playlist already.
+    pub skip_duplicates: bool,
+    /// Files that are opened are only added, not played.
+    pub enqueue: bool,
 }
 
 impl Default for State {
@@ -38,6 +42,8 @@ impl Default for State {
             shuffle: false,
             device: None,
             replay_gain: ReplayGainMode::Off,
+            skip_duplicates: true,
+            enqueue: false,
         }
     }
 }
