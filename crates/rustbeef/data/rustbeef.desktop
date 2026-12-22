@@ -8,6 +8,6 @@ Icon=rustbeef
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 Keywords=music;player;audio;mp3;flac;ogg;cue;playlist;
-MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/wav;audio/x-wav;audio/vnd.wave;application/x-cue;audio/x-mpegurl;audio/mpegurl;
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/wav;audio/x-wav;audio/vnd.wave;audio/mp4;audio/x-m4a;audio/aiff;audio/x-aiff;application/x-cue;audio/x-mpegurl;audio/mpegurl;
 StartupNotify=true
 StartupWMClass=rustbeef

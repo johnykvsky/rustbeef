@@ -11,6 +11,7 @@ mod system_theme;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod tray;
 mod widgets;
 
 use std::path::PathBuf;
@@ -102,6 +103,8 @@ fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 background.open(paths);
             }
             mpris::start(&background);
+            let tray = background.controller().tray();
+            background.show_tray(tray);
             let weak = Arc::downgrade(&background);
             listener.listen(move |paths| {
                 let Some(background) = weak.upgrade() else {

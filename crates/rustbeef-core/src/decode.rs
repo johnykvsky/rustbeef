@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use symphonia::core::audio::{Channels, GenericAudioBufferRef, Position};
-use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP3, CODEC_ID_VORBIS};
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_MP3, CODEC_ID_VORBIS,
+};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
@@ -15,6 +17,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Timestamp;
 
 use crate::ReplayGain;
+use crate::mp4;
 use crate::tags::{self, Tags};
 use crate::{Error, Result};
 
@@ -41,6 +44,8 @@ pub struct Decoder {
     /// Timestamp of frame 0.
     zero_ts: i64,
     delay: u32,
+    /// The codec does not cut off what is before frame 0 and behind the end, so we do.
+    cut: bool,
     /// Frames to decode before a seek target until the codec's output is right again.
     preroll: u64,
     /// The last decoded block (stereo), the frame it starts at and how much of it was read.
@@ -49,6 +54,8 @@ pub struct Decoder {
     cursor: usize,
     raw: Vec<f32>,
     decoded_any: bool,
+    /// Not to be read any further.
+    ended: bool,
     last_error: Option<String>,
     replay_gain: Option<ReplayGain>,
 }
@@ -149,8 +156,17 @@ impl Decoder {
             "vorbis" => "Vorbis".to_owned(),
             name => name.to_uppercase(),
         };
-        let lossy = [CODEC_ID_MP3, CODEC_ID_VORBIS].contains(&params.codec);
-        let frames = track.num_frames;
+        let lossy = [CODEC_ID_AAC, CODEC_ID_MP3, CODEC_ID_VORBIS].contains(&params.codec);
+        let bits = match (params.codec, params.extra_data.as_deref()) {
+            // symphonia does not hand it out: the sixth byte of the setup data.
+            (CODEC_ID_ALAC, Some(&[_, _, _, _, _, bits, ..])) => Some(u32::from(bits)),
+            _ => params.bits_per_sample,
+        };
+        let trim = (params.codec == CODEC_ID_AAC)
+            .then(|| mp4::trim(&path, sample_rate))
+            .flatten();
+        let frames = trim.map(|trim| trim.frames).or(track.num_frames);
+        let delay = trim.map_or(track.delay.unwrap_or(0), |trim| trim.delay);
         let size = std::fs::metadata(&path)?.len();
         let kbps = frames
             .filter(|&f| f > 0)
@@ -159,11 +175,12 @@ impl Decoder {
             codec: codec_name,
             sample_rate,
             channels: params.channels.as_ref().map_or(2, |c| c.count() as u16),
-            bits: if lossy { None } else { params.bits_per_sample },
+            bits: if lossy { None } else { bits },
             frames,
             kbps,
         };
         let preroll = match params.codec {
+            CODEC_ID_AAC => 2 * 1024,
             CODEC_ID_MP3 => 10 * 1152,
             CODEC_ID_VORBIS => 2 * 8192,
             _ => 0,
@@ -174,14 +191,16 @@ impl Decoder {
             format,
             codec,
             track_id: track.id,
-            zero_ts: zero_ts(&track),
-            delay: track.delay.unwrap_or(0),
+            zero_ts: zero_ts(&track) + trim.map_or(0, |trim| i64::from(trim.delay)),
+            delay,
+            cut: trim.is_some(),
             preroll,
             block: Vec::new(),
             block_start: 0,
             cursor: 0,
             raw: Vec::new(),
             decoded_any: false,
+            ended: false,
             last_error: None,
             replay_gain: None,
         })
@@ -231,6 +250,22 @@ impl Decoder {
             self.cursor = (frame - self.block_start) as usize;
             return Ok(());
         }
+        if self.jump(frame).is_ok_and(|there| there) {
+            return Ok(());
+        }
+        // Some formats cannot go on after an error or the end of the file.
+        self.reopen()?;
+        if self.jump(frame).is_ok_and(|there| there) {
+            return Ok(());
+        }
+        // Not seekable, or past the target: start over and decode up to it.
+        self.reopen()?;
+        self.skip_to(frame)?;
+        Ok(())
+    }
+
+    /// False if the file cannot do it.
+    fn jump(&mut self, frame: u64) -> Result<bool> {
         let from = frame.saturating_sub(self.preroll);
         // The encoder delay sits before frame 0, and has to be decoded too.
         let ts = if from == 0 {
@@ -245,19 +280,20 @@ impl Decoder {
         let sought = self.format.seek(SeekMode::Accurate, to).is_ok();
         self.codec.reset();
         self.clear(from);
-        if sought && self.skip_to(frame)? {
-            return Ok(());
-        }
-        // Not seekable, or past the target: start over and decode up to it.
+        self.ended = false;
+        Ok(sought && self.skip_to(frame)?)
+    }
+
+    fn reopen(&mut self) -> Result<()> {
         let Opened {
             format,
             codec,
             track,
         } = open(&self.path)?;
         (self.format, self.codec, self.track_id) = (format, codec, track.id);
-        self.zero_ts = zero_ts(&track);
+        self.zero_ts = zero_ts(&track) + if self.cut { i64::from(self.delay) } else { 0 };
         self.clear(0);
-        self.skip_to(frame)?;
+        self.ended = false;
         Ok(())
     }
 
@@ -292,6 +328,9 @@ impl Decoder {
     /// Replaces the current block. False at the end of the file.
     fn decode_block(&mut self) -> Result<bool> {
         self.clear(self.block_end());
+        if self.ended {
+            return Ok(false);
+        }
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(packet)) => packet,
@@ -318,6 +357,9 @@ impl Decoder {
                     let ts = packet.pts.get().saturating_sub(self.zero_ts);
                     self.block_start = ts.max(0) as u64;
                     self.decoded_any = true;
+                    if self.cut && !self.cut_block(ts) {
+                        continue;
+                    }
                     return Ok(true);
                 }
                 // Skip broken packets, like every other player.
@@ -328,7 +370,21 @@ impl Decoder {
         }
     }
 
+    /// Leaves only what is meant to be heard of a block that starts at `ts`. False if that is
+    /// nothing.
+    fn cut_block(&mut self, ts: i64) -> bool {
+        let before = usize::try_from(-ts.min(0)).unwrap_or(usize::MAX);
+        let before = before.saturating_mul(2).min(self.block.len());
+        self.block.drain(..before);
+        let left = self.info.frames.unwrap_or(u64::MAX);
+        let left = left.saturating_sub(self.block_start).saturating_mul(2);
+        self.block
+            .truncate(usize::try_from(left).unwrap_or(usize::MAX));
+        !self.block.is_empty()
+    }
+
     fn end(&mut self) -> Result<bool> {
+        self.ended = true;
         match self.last_error.take() {
             Some(e) if !self.decoded_any => Err(Error::Damaged(e)),
             _ => Ok(false),

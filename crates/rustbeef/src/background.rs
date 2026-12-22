@@ -2,13 +2,15 @@
 //! window being drawn, because a minimized one is not.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use egui::{ViewportCommand, ViewportId};
 use rustbeef_core::{Controller, scan};
+
+use crate::tray::Tray;
 
 const UPDATE_EVERY: Duration = Duration::from_millis(100);
 
@@ -29,6 +31,10 @@ pub struct Background {
     waiting: AtomicUsize,
     jobs: Mutex<Sender<Job>>,
     ctx: egui::Context,
+    tray: Mutex<Option<Tray>>,
+    /// The window is in the tray only.
+    hidden: AtomicBool,
+    quitting: AtomicBool,
 }
 
 impl Background {
@@ -40,6 +46,9 @@ impl Background {
             waiting: AtomicUsize::new(0),
             jobs: Mutex::new(jobs),
             ctx,
+            tray: Mutex::default(),
+            hidden: AtomicBool::new(false),
+            quitting: AtomicBool::new(false),
         });
         // The threads do not keep it alive, so everything ends with the window.
         let weak = Arc::downgrade(&this);
@@ -75,7 +84,71 @@ impl Background {
         self.send(Job::Add { paths, play });
     }
 
+    /// Adds the icon to the tray, or takes it away.
+    pub fn show_tray(self: &Arc<Self>, show: bool) {
+        if !show {
+            *lock(&self.tray) = None;
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            let tray = Tray::start(weak.clone());
+            let Some(this) = weak.upgrade() else { return };
+            match tray {
+                // It may be unwanted again by now.
+                Ok(tray) if this.controller().tray() => *lock(&this.tray) = Some(tray),
+                Ok(_) => {}
+                Err(e) => eprintln!("rustbeef: no system tray: {e}"),
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub fn use_tray(&self, tray: Tray) {
+        *lock(&self.tray) = Some(tray);
+    }
+
+    /// The music goes on. False if there would be no way back.
+    pub fn hide_window(&self) -> bool {
+        // Wayland does not let a window hide.
+        let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        let can_hide = cfg!(test) || !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"));
+        let online = lock(&self.tray).as_ref().is_some_and(Tray::is_online);
+        if !can_hide || !online {
+            return false;
+        }
+        self.hidden.store(true, Relaxed);
+        self.window(ViewportCommand::Visible(false));
+        true
+    }
+
+    #[cfg(test)]
+    pub fn is_hidden(&self) -> bool {
+        self.hidden.load(Relaxed)
+    }
+
+    /// For the close button. False if the program should end.
+    pub fn close_to_tray(&self) -> bool {
+        !self.quitting.load(Relaxed) && self.hide_window()
+    }
+
+    pub fn quit(&self) {
+        self.quitting.store(true, Relaxed);
+        self.window(ViewportCommand::Close);
+    }
+
+    /// Hides it only if it is in use, or else it may just be behind another one.
+    pub fn toggle_window(&self) {
+        let focused = self.ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        if self.hidden.load(Relaxed) || !focused || !self.hide_window() {
+            self.show_window();
+        }
+    }
+
     pub fn show_window(&self) {
+        if self.hidden.swap(false, Relaxed) {
+            self.window(ViewportCommand::Visible(true));
+        }
         self.window(ViewportCommand::Minimized(false));
         self.window(ViewportCommand::Focus);
     }

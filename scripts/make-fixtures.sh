@@ -14,18 +14,25 @@ for part in full a b; do
     ff -i $part.wav -c:a flac $part.flac
     ff -i $part.wav -c:a libvorbis -q:a 6 $part.ogg
     ff -i $part.wav -c:a libmp3lame -b:a 192k $part.mp3
+    ff -i $part.wav -c:a aac -b:a 192k $lossless $part.m4a
 done
 # No length header: the length has to be guessed.
 ff -i full.wav -c:a libmp3lame -q:a 4 -write_xing 0 noheader.mp3
 # Long enough for many Ogg pages.
 ff -f lavfi -i "aevalsrc=0.4*sin(2*PI*(200*t+50*t*t))|0.3*sin(2*PI*(3000*t-60*t*t)):s=44100:d=20" -c:a libvorbis -q:a 1 long.ogg
+# 24 bit.
+ff -i full.wav -af volume=0.7 -c:a flac -sample_fmt s32 $lossless deep.flac
+ff -i deep.flac -c:a alac $lossless deep.m4a
 rm a.wav b.wav
 
 # The same tags in every format, and a cue sheet inside a FLAC. Needs metaflac.
-for kind in flac mp3 ogg wav; do
+for kind in flac mp3 ogg wav m4a aiff; do
     codec="-c copy"
     from=a.$kind
-    if [ $kind = wav ]; then codec="-c:a pcm_s16le" from=a.flac; fi
+    case $kind in
+        wav) codec="-c:a pcm_s16le" from=a.flac ;;
+        aiff) codec="-c:a pcm_s16be -write_id3v2 1" from=a.flac ;;
+    esac
     ff -i $from $codec -metadata title="Zażółć gęślą" -metadata artist="Jan Óskar" \
         -metadata album="Płyta" -metadata album_artist="Różni" -metadata track=3/12 \
         -metadata disc=2/2 -metadata date=1998-05-17 -metadata genre=Jazz tagged.$kind

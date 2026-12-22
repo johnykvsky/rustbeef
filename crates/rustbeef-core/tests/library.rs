@@ -73,7 +73,14 @@ const CUE: &str = "PERFORMER \"The Band\"\nTITLE \"The Album\"\nREM DATE 1998\nF
 
 #[test]
 fn tags_of_every_format() {
-    for name in ["tagged.flac", "tagged.mp3", "tagged.ogg", "tagged.wav"] {
+    for name in [
+        "tagged.flac",
+        "tagged.mp3",
+        "tagged.ogg",
+        "tagged.wav",
+        "tagged.m4a",
+        "tagged.aiff",
+    ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(name);
@@ -315,10 +322,13 @@ fn the_session_is_restored() {
         current: Some(2),
         position: Duration::from_millis(1234),
         volume: 0.5,
+        loud: 0.5,
+        volumes: [("hw:CARD=DAC,DEV=0".into(), 0.4)].into(),
         repeat: Repeat::All,
         shuffle: true,
         skip_duplicates: false,
         enqueue: true,
+        tray: false,
     };
     store.save_playlist(&items).unwrap();
     store.save_state(&state).unwrap();

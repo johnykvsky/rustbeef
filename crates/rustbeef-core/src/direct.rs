@@ -597,7 +597,7 @@ mod tests {
     fn record(name: &str, tracks: &[Track]) -> Vec<i32> {
         let recorder = Recorder::new(name);
         let player = Player::new();
-        player.set_device(Some(recorder.id()));
+        player.set_device(Some(recorder.id()), 1.0);
         player.set_replay_gain(ReplayGainMode::Off);
         player.play(tracks[0].clone());
         player.set_next(tracks.get(1).cloned());
@@ -651,7 +651,7 @@ mod tests {
     #[test]
     fn a_missing_device_is_an_error_and_no_other_is_used() {
         let player = Player::new();
-        player.set_device(Some("hw:CARD=NoSuchCard,DEV=0".into()));
+        player.set_device(Some("hw:CARD=NoSuchCard,DEV=0".into()), 1.0);
         player.play(Track::file(1, fixture("a.flac")));
         let event = player
             .events()

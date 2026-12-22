@@ -12,6 +12,7 @@ use rustbeef_core::{Controller, Item, PlayState, Player, Repeat};
 
 use crate::app::App;
 use crate::background::{Background, Job};
+use crate::tray::Tray;
 
 /// A bus of its own, so that the desktop does not notice the test.
 pub struct Bus(Child, String);
@@ -478,6 +479,58 @@ fn shuffle_repeat_and_volume() {
 }
 
 #[test]
+fn escape_hides_the_window_only_if_there_is_a_tray() {
+    let mut w = Window::new(songs());
+    w.double_click_row("Low Tide");
+    w.key(NONE, Key::Escape);
+    assert!(!w.background.is_hidden());
+    assert!(!w.background.close_to_tray());
+
+    w.background.use_tray(Tray::fake());
+    // The search first.
+    w.key(Modifiers::COMMAND, Key::F);
+    w.harness
+        .input_mut()
+        .events
+        .push(Event::Text("tide".into()));
+    w.run();
+    w.key(NONE, Key::Escape);
+    assert!(!w.background.is_hidden());
+    assert!(w.has_row("Salt and Iron"));
+    w.key(NONE, Key::Escape);
+    assert!(w.background.is_hidden());
+    w.until("playing", |w| w.state() == PlayState::Playing);
+    w.background.show_window();
+    assert!(!w.background.is_hidden());
+
+    assert!(w.background.close_to_tray());
+    w.background.quit();
+    assert!(!w.background.close_to_tray());
+}
+
+#[test]
+fn play_next_from_the_menu() {
+    let mut w = Window::new(songs());
+    w.double_click_row("Low Tide");
+    let at = w.row("Fluorescent").rect().center();
+    for pressed in [true, false] {
+        w.harness.input_mut().events.push(Event::PointerMoved(at));
+        w.harness.input_mut().events.push(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: NONE,
+        });
+        w.run();
+    }
+    w.click("Play next");
+    assert_eq!(
+        w.titles()[..3],
+        ["Low Tide", "Fluorescent", "Harbour Lights"]
+    );
+}
+
+#[test]
 fn drag_the_position() {
     let mut w = Window::new(songs());
     w.double_click_row("Low Tide");
@@ -688,7 +741,7 @@ fn a_device_is_used_directly_and_the_status_bar_says_what_happens() {
     window.run();
     window
         .harness
-        .get_by_label("44.1 kHz / 16 bit » device, bit-perfect");
+        .get_by_label("Bit-perfect: 44.1 kHz / 16 bit » device");
 
     window.click("Menu");
     window.click("Sound output");

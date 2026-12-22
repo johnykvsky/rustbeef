@@ -23,7 +23,7 @@ const VOLUME_STEP: f32 = 0.05;
 /// After a jump the player needs a moment to report the new position.
 const JUMP_TIME: Duration = Duration::from_millis(200);
 
-const SHORTCUTS: [(&str, &str); 15] = [
+const SHORTCUTS: [(&str, &str); 16] = [
     ("Space", "Play or pause"),
     ("Enter, double click", "Play the selected track"),
     ("Ctrl + Left / Right", "Previous / next track"),
@@ -38,6 +38,7 @@ const SHORTCUTS: [(&str, &str); 15] = [
     ("Ctrl + F", "Find (Enter plays the first, Esc ends)"),
     ("Ctrl + O", "Add files"),
     ("Ctrl + S", "Save the playlist"),
+    ("Esc", "Hide the window in the system tray"),
     ("Ctrl + Q", "Quit"),
 ];
 
@@ -76,8 +77,6 @@ pub struct App {
     moving: bool,
     dragged_to: Option<f32>,
     jumped: Option<(Duration, Instant)>,
-    /// Before it was muted.
-    loud: f32,
     dialog: Option<Dialog>,
     picked: (Sender<Option<Job>>, Receiver<Option<Job>>),
     picking: bool,
@@ -102,7 +101,6 @@ impl App {
             moving: false,
             dragged_to: None,
             jumped: None,
-            loud: 1.0,
             dialog: None,
             picked: channel(),
             picking: false,
@@ -230,7 +228,7 @@ impl App {
             self.pick(Pick::SaveAs, ui);
         }
         if pressed(CTRL, Key::Q) {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            self.background.quit();
         }
         // Everything else could be meant for the field or button that has the focus.
         if ui.memory(|m| m.focused().is_some()) {
@@ -306,6 +304,10 @@ impl App {
             controller.play(id);
         }
         if pressed(NONE, Key::Escape) && !std::mem::take(&mut self.moving) {
+            // One thing after the other.
+            if self.query.is_empty() {
+                self.background.hide_window();
+            }
             self.query.clear();
         }
     }
@@ -465,12 +467,21 @@ impl App {
         if response.clicked() {
             controller.set_enqueue(enqueue);
         }
+        let mut tray = controller.tray();
+        let response = ui.checkbox(&mut tray, "Tray icon").on_hover_text(
+            "The music goes on in the system tray when the window is closed.\n\
+             Quit with Ctrl + Q, or from the menu here or of the icon.",
+        );
+        if response.clicked() {
+            controller.set_tray(tray);
+            self.background.show_tray(tray);
+        }
         ui.separator();
         if ui.button("Keyboard shortcuts").clicked() {
             self.dialog = Some(Dialog::Shortcuts);
         }
         if ui.button("Quit").clicked() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            self.background.quit();
         }
     }
 
@@ -493,6 +504,7 @@ impl App {
         let area = ui.max_rect();
         let Clicked {
             play,
+            play_next,
             sort,
             remove,
             open_folder,
@@ -523,6 +535,9 @@ impl App {
         }
         if let Some(id) = play {
             controller.play(id);
+        }
+        if play_next {
+            controller.play_next(self.selection.ids());
         }
         if let Some(column) = sort {
             self.sort(controller, column);
@@ -678,12 +693,7 @@ impl App {
         };
         let label = if volume > 0.0 { "Mute" } else { "Sound on" };
         if icon_button(ui, pos2(right.left() + 6.0, y), sign, small, p.text, label).clicked() {
-            if volume > 0.0 {
-                self.loud = volume;
-                controller.set_volume(0.0);
-            } else {
-                controller.set_volume(self.loud);
-            }
+            controller.toggle_mute();
         }
         let (response, new) = bar(
             ui,
@@ -817,10 +827,17 @@ impl App {
         let signal = controller.status().signal;
         let rect = area.with_max_x(right);
         if rect.width() > 100.0
-            && let Some((short, long)) = signal.map(|s| path_of(&s, controller.volume()))
+            && let Some(signal) = signal
         {
+            let (short, long) = path_of(&signal, controller.volume());
             let align = Align2::RIGHT_CENTER;
-            let width = text(ui, rect, align, &short, font.clone(), p.weak);
+            let width = if signal.bit_perfect() {
+                let width = text(ui, rect, align, &short, bold(13.0), p.accent) + 5.0;
+                let rect = rect.with_max_x(right - width);
+                width + text(ui, rect, align, fill::CHECK_CIRCLE, filled(15.0), p.accent)
+            } else {
+                text(ui, rect, align, &short, font.clone(), p.weak)
+            };
             let rect = rect.with_min_x(right - width);
             let response = ui.interact(rect, ui.scope_id().with("signal"), Sense::hover());
             response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &short));
@@ -992,6 +1009,10 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         theme::follow_desktop(ctx);
+        // Also runs while the window is hidden.
+        if ctx.input(|i| i.viewport().close_requested()) && self.background.close_to_tray() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -1027,7 +1048,7 @@ fn output_menu(controller: &mut Controller, ui: &mut Ui) {
         let chosen = now.as_ref() == Some(&device.id);
         let response = ui.radio(chosen, &device.name).on_hover_text(
             "Every file at its own sample rate and unchanged, if the device can do it.\n\
-             The volume of the desktop may not apply: rustbeef turns its own down to 30 % first.",
+             The volume of the desktop may not apply: rustbeef starts at 30 % with a new one.",
         );
         if response.clicked() {
             controller.set_device(Some(device.id));
@@ -1073,10 +1094,8 @@ fn ask_for(pick: Pick) -> Option<Job> {
     match pick {
         Pick::Files => {
             // Both cases, because the filter is exact on Linux.
-            let types = [
-                "mp3", "ogg", "oga", "flac", "wav", "wave", "cue", "m3u", "m3u8",
-            ];
-            let upper = types.map(str::to_uppercase);
+            let types = [&rustbeef_core::AUDIO[..], &["cue", "m3u", "m3u8"]].concat();
+            let upper: Vec<String> = types.iter().map(|t| t.to_uppercase()).collect();
             let all: Vec<&str> = types
                 .into_iter()
                 .chain(upper.iter().map(String::as_str))

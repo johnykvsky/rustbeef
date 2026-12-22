@@ -86,10 +86,11 @@ fn from_revision(revision: &MetadataRevision, bytes: bool) -> Tags {
 fn add(tags: &mut Tags, tag: &Tag, bytes: bool) {
     // Repeated tags are several artists, genres...
     let join = |to: &mut Option<String>, value: &str| {
-        let value = repair(
-            value.trim_matches(|c: char| c == '\0' || c.is_whitespace()),
-            bytes,
-        );
+        // Repaired first: a part of a letter can look like a space.
+        let value = repair(value.trim_matches('\0'), bytes);
+        let value = value
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+            .to_owned();
         if value.is_empty() {
             return;
         }

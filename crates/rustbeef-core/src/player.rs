@@ -132,7 +132,8 @@ enum Command {
     Stop,
     Seek(Duration),
     OutputLost(u32),
-    SetDevice(Option<String>),
+    SetVolume(f32),
+    SetDevice(Option<String>, f32),
     SetReplayGain(ReplayGainMode),
     /// Answers when all commands before it are done.
     #[cfg(test)]
@@ -144,7 +145,6 @@ pub struct Player {
     commands: Sender<Command>,
     events: Receiver<Event>,
     status: Arc<Mutex<Status>>,
-    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -173,7 +173,7 @@ impl Player {
         let shared = Arc::new(Shared::default());
         shared.gain.store(1f32.to_bits(), Relaxed);
         let thread = {
-            let (tx, status, shared) = (commands.clone(), status.clone(), shared.clone());
+            let (tx, status) = (commands.clone(), status.clone());
             std::thread::Builder::new()
                 .name("player".into())
                 .spawn(move || Engine::new(tx, event_tx, status, shared, make()).run(&rx))
@@ -183,7 +183,6 @@ impl Player {
             commands,
             events,
             status,
-            shared,
             thread: Some(thread),
         }
     }
@@ -229,17 +228,13 @@ impl Player {
 
     /// From 0 to 1, spread the way loudness is heard.
     pub fn set_volume(&self, volume: f32) {
-        let volume = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.shared.gain.store(volume.powi(3).to_bits(), Relaxed);
+        self.send(Command::SetVolume(volume));
     }
 
-    /// Opens this device directly, or uses the sound server again.
-    pub fn set_device(&self, device: Option<String>) {
-        self.send(Command::SetDevice(device));
+    /// Opens this device directly, or uses the sound server again. Each needs a volume of its
+    /// own, and must never be heard with that of the other.
+    pub fn set_device(&self, device: Option<String>, volume: f32) {
+        self.send(Command::SetDevice(device, volume));
     }
 
     pub fn set_replay_gain(&self, mode: ReplayGainMode) {
@@ -443,10 +438,12 @@ impl Engine {
                 self.update();
                 let _ = done.send(());
             }
-            Command::SetDevice(device) => {
+            Command::SetVolume(volume) => self.set_volume(volume),
+            Command::SetDevice(device, volume) => {
                 self.update();
                 self.fade_out();
                 self.close_output();
+                self.set_volume(volume);
                 self.output.select(device);
                 if self.state != PlayState::Stopped {
                     self.restart_at(None);
@@ -472,6 +469,15 @@ impl Engine {
             }
             _ => {}
         }
+    }
+
+    fn set_volume(&self, volume: f32) {
+        let volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.shared.gain.store(volume.powi(3).to_bits(), Relaxed);
     }
 
     fn set_state(&mut self, state: PlayState) {
@@ -1134,7 +1140,7 @@ pub(crate) mod tests {
     fn split_files_join_without_a_gap() {
         let whole = decoded("full.wav");
         // Lossy codecs are off by some noise, but a gap or a shift would be off by up to 0.8.
-        for (kind, tolerance) in [("flac", 0.0), ("ogg", 0.05), ("mp3", 0.05)] {
+        for (kind, tolerance) in [("flac", 0.0), ("ogg", 0.05), ("mp3", 0.05), ("m4a", 0.1)] {
             let mut rig = Rig::new(44_100);
             let tracks = [
                 Track::file(1, fixture(&format!("a.{kind}"))),
@@ -1166,7 +1172,7 @@ pub(crate) mod tests {
     #[test]
     fn cue_tracks_add_up_to_the_file() {
         // The last piece has no end, like the last track of a cue sheet.
-        for name in ["full.flac", "full.mp3", "full.ogg", "full.wav"] {
+        for name in ["full.flac", "full.mp3", "full.ogg", "full.wav", "full.m4a"] {
             let tracks = [
                 part(1, name, 0, Some(31)),
                 part(2, name, 31, Some(100)),
@@ -1430,7 +1436,7 @@ pub(crate) mod tests {
         assert_eq!((signal.source_rate, signal.output_rate), (44_100, 48_000));
         assert!(signal.converted() && !signal.bit_perfect());
 
-        rig.player.set_device(Some("other".into()));
+        rig.player.set_device(Some("other".into()), 1.0);
         rig.sync();
         let status = rig.player.status();
         let position = status.position;
@@ -1453,7 +1459,7 @@ pub(crate) mod tests {
         let track = Track::file(1, fixture("full.flac"));
         rig.player.load_paused(track, Duration::from_secs(1));
         rig.sync();
-        rig.player.set_device(Some("other".into()));
+        rig.player.set_device(Some("other".into()), 1.0);
         rig.sync();
         assert_eq!(rig.output.lock().unwrap().openings, 0);
         assert_eq!(rig.player.status().position, Duration::from_secs(1));

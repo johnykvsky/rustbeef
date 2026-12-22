@@ -163,11 +163,15 @@ pub fn path_of(signal: &Signal, volume: f32) -> (String, String) {
     let to = if signal.exclusive { "device" } else { "system" };
     let mut short = format!("{source} » {to}");
     if signal.bit_perfect() {
-        short += ", bit-perfect";
+        short = format!("Bit-perfect: {short}");
         lines.push("The device gets exactly the numbers that are in the file.".into());
     } else if !changes.is_empty() {
         short = format!("{short}, {}", changes.join(", "));
     } else {
+        // Nobody expects it of a lossy file.
+        if !signal.exclusive && signal.source_bits.is_some() {
+            short += ", not bit-perfect";
+        }
         lines.push("rustbeef changes nothing.".into());
     }
     if !signal.exclusive {
@@ -195,7 +199,7 @@ mod tests {
             ..Default::default()
         };
         let short = |signal: Signal| path_of(&signal, 0.3).0;
-        assert_eq!(short(cd), "44.1 kHz / 16 bit » device, bit-perfect");
+        assert_eq!(short(cd), "Bit-perfect: 44.1 kHz / 16 bit » device");
         let shared = Signal {
             exclusive: false,
             output_rate: 48_000,
@@ -205,6 +209,14 @@ mod tests {
         assert_eq!(
             short(shared),
             "44.1 kHz / 16 bit » system, converted to 48 kHz"
+        );
+        let same_rate = Signal {
+            output_rate: 44_100,
+            ..shared
+        };
+        assert_eq!(
+            short(same_rate),
+            "44.1 kHz / 16 bit » system, not bit-perfect"
         );
         let changed = Signal {
             volume_changed: true,
@@ -220,6 +232,11 @@ mod tests {
             ..cd
         };
         assert_eq!(short(lossy), "44.1 kHz » device");
+        let lossy = Signal {
+            source_bits: None,
+            ..same_rate
+        };
+        assert_eq!(short(lossy), "44.1 kHz » system");
         let cut = Signal {
             source_bits: Some(24),
             output_bits: Some(16),

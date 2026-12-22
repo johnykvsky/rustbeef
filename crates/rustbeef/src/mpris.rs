@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use egui::ViewportCommand;
 use rustbeef_core::{Controller, PlayState, Repeat, m3u};
 use zbus::connection::{Builder, Connection};
 use zbus::{ObjectPath, OwnedVariant, Variant, block_on, fdo, interface};
@@ -197,7 +196,7 @@ impl Root {
     }
 
     fn quit(&self) -> fdo::Result<()> {
-        background(&self.0)?.window(ViewportCommand::Close);
+        background(&self.0)?.quit();
         Ok(())
     }
 
@@ -238,6 +237,10 @@ impl Root {
             "audio/flac",
             "audio/ogg",
             "audio/wav",
+            "audio/mp4",
+            "audio/x-m4a",
+            "audio/aiff",
+            "audio/x-aiff",
             "application/x-cue",
             "audio/x-mpegurl",
         ]

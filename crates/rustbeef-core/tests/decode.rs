@@ -34,7 +34,9 @@ fn every_format_has_the_right_length_and_sound() {
     let wav = decoded("full.wav");
     assert_eq!(wav.len() as u64, FRAMES * 2);
     assert!(decoded("full.flac") == wav);
-    for name in ["full.mp3", "full.ogg"] {
+    assert!(decoded("tagged.aiff") == decoded("a.flac"));
+    assert!(decoded("deep.m4a") == decoded("deep.flac"));
+    for name in ["full.mp3", "full.ogg", "full.m4a"] {
         let sound = decoded(name);
         assert_eq!(sound.len(), wav.len(), "{name}");
         let off = worst(&sound, &wav);
@@ -50,6 +52,8 @@ fn info() {
         ("full.flac", "FLAC", Some(16)),
         ("full.mp3", "MP3", None),
         ("full.ogg", "Vorbis", None),
+        ("full.m4a", "AAC", None),
+        ("deep.m4a", "ALAC", Some(24)),
     ] {
         let info = info(name);
         assert_eq!(
@@ -65,6 +69,7 @@ fn info() {
         );
     }
     assert_eq!(info("full.wav").kbps, Some(1411));
+    assert_eq!(info("tagged.aiff").bits, Some(16));
 }
 
 #[test]
@@ -74,6 +79,8 @@ fn seek_is_exact() {
         "full.flac",
         "full.mp3",
         "full.ogg",
+        "full.m4a",
+        "deep.m4a",
         "noheader.mp3",
     ] {
         let whole = decoded(name);
@@ -130,6 +137,8 @@ fn seek_past_the_end_is_the_end() {
         "full.flac",
         "full.mp3",
         "full.ogg",
+        "full.m4a",
+        "deep.m4a",
         "noheader.mp3",
     ] {
         let mut decoder = Decoder::open(fixture(name)).unwrap();

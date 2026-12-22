@@ -1,6 +1,6 @@
 //! The playlist and the player together: everything a user interface needs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -8,12 +8,12 @@ use crate::ReplayGainMode;
 use crate::m3u;
 use crate::player::{Event, PlayState, Player, Status};
 use crate::playlist::{Column, Item, Playlist, Repeat};
-use crate::store::{State, Store};
+use crate::store::{CAREFUL_VOLUME, Saver, State, Store};
 
 /// "Previous" goes to the start of the track when more than this has been played.
 const RESTART_AFTER: Duration = Duration::from_secs(3);
-/// A device that is opened directly can be far louder than the desktop has it.
-const CAREFUL_VOLUME: f32 = 0.3;
+/// Below this, a volume is not worth going back to: the slider only passes there on its way to 0.
+const AUDIBLE: f32 = 0.1;
 const SAVE_EVERY: Duration = Duration::from_secs(10);
 
 pub struct Controller {
@@ -28,11 +28,16 @@ pub struct Controller {
     /// Where the current track was started.
     started_at: Duration,
     volume: f32,
+    /// Before it was muted.
+    loud: f32,
+    /// Of the other outputs, by device.
+    volumes: BTreeMap<String, f32>,
     device: Option<String>,
     replay_gain: ReplayGainMode,
     skip_duplicates: bool,
     enqueue: bool,
-    store: Option<Store>,
+    tray: bool,
+    saver: Option<Saver>,
     saved_state: Option<State>,
     saved_at: Instant,
     playlist_changed: bool,
@@ -55,11 +60,14 @@ impl Controller {
             active: false,
             started_at: Duration::ZERO,
             volume: 1.0,
+            loud: state.loud.clamp(0.0, 1.0),
+            volumes: state.volumes,
             device: None,
             replay_gain: state.replay_gain,
             skip_duplicates: state.skip_duplicates,
             enqueue: state.enqueue,
-            store,
+            tray: state.tray,
+            saver: store.map(Saver::new),
             saved_state: None,
             saved_at: Instant::now(),
             playlist_changed: false,
@@ -68,7 +76,7 @@ impl Controller {
         this.set_volume(state.volume);
         this.player.set_replay_gain(this.replay_gain);
         if state.device.is_some() {
-            this.player.set_device(state.device.clone());
+            this.player.set_device(state.device.clone(), this.volume);
             this.device = state.device;
         }
         if let Some(&id) = state.current.and_then(|i| ids.get(i)) {
@@ -134,7 +142,11 @@ impl Controller {
             }
         }
         if self.saved_at.elapsed() >= SAVE_EVERY || self.playlist_changed {
-            self.save();
+            self.save_soon();
+        }
+        if let Some(e) = self.saver.as_ref().and_then(Saver::failure) {
+            self.messages
+                .push(format!("The playlist could not be saved: {e}"));
         }
     }
 
@@ -250,12 +262,30 @@ impl Controller {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
-        self.volume = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        self.keep_volume(volume);
         self.player.set_volume(self.volume);
+    }
+
+    fn keep_volume(&mut self, volume: f32) {
+        self.volume = match volume {
+            // Steps do not add up exactly, but only 0 is silent and only 1 changes nothing.
+            v if v < 0.0005 => 0.0,
+            v if v < 0.9995 => v,
+            _ => 1.0,
+        };
+        if self.volume >= AUDIBLE {
+            self.loud = self.volume;
+        }
+    }
+
+    /// Off, or back to where it was.
+    pub fn toggle_mute(&mut self) {
+        if self.volume > 0.0 {
+            self.loud = self.volume;
+            self.set_volume(0.0);
+        } else {
+            self.set_volume(self.loud.max(0.01));
+        }
     }
 
     /// The device that is opened directly, or None for the sound server.
@@ -263,16 +293,26 @@ impl Controller {
         self.device.as_deref()
     }
 
-    /// Turns the volume down for a device, because nothing else may do it any more.
+    /// Every output has its own volume. It is low for a new device, because nothing else may
+    /// turn it down any more.
     pub fn set_device(&mut self, device: Option<String>) {
         if self.device == device {
             return;
         }
-        if device.is_some() {
-            self.set_volume(self.volume.min(CAREFUL_VOLUME));
+        let muted = self.volume == 0.0;
+        let now = if muted { self.loud } else { self.volume };
+        let old = std::mem::replace(&mut self.device, device.clone());
+        self.volumes.insert(old.unwrap_or_default(), now);
+        let known = self.volumes.get(device.as_deref().unwrap_or_default());
+        self.loud = match known {
+            Some(volume) => volume.clamp(0.0, 1.0),
+            None if device.is_some() => now.min(CAREFUL_VOLUME),
+            None => now,
+        };
+        if !muted {
+            self.keep_volume(self.loud);
         }
-        self.device.clone_from(&device);
-        self.player.set_device(device);
+        self.player.set_device(device, self.volume);
     }
 
     pub fn replay_gain(&self) -> ReplayGainMode {
@@ -302,6 +342,15 @@ impl Controller {
 
     pub fn set_enqueue(&mut self, enqueue: bool) {
         self.enqueue = enqueue;
+    }
+
+    /// The program has an icon in the system tray, and closing the window only hides it.
+    pub fn tray(&self) -> bool {
+        self.tray
+    }
+
+    pub fn set_tray(&mut self, tray: bool) {
+        self.tray = tray;
     }
 
     pub fn set_repeat(&mut self, repeat: Repeat) {
@@ -362,6 +411,12 @@ impl Controller {
         self.changed();
     }
 
+    /// These are played after the current track.
+    pub fn play_next(&mut self, ids: &HashSet<u64>) {
+        self.playlist.play_next(ids);
+        self.changed();
+    }
+
     pub fn sort(&mut self, column: Column, descending: bool) {
         self.playlist.sort(column, descending);
         self.changed();
@@ -378,8 +433,15 @@ impl Controller {
 
     /// Writes what has changed. Also done from time to time, and when dropped.
     pub fn save(&mut self) {
+        self.save_soon();
+        if let Some(saver) = &self.saver {
+            saver.wait();
+        }
+    }
+
+    fn save_soon(&mut self) {
         self.saved_at = Instant::now();
-        let Some(store) = &self.store else { return };
+        let Some(saver) = &self.saver else { return };
         let status = self.status();
         let position = match self.playlist.current() {
             None => Duration::ZERO,
@@ -394,27 +456,23 @@ impl Controller {
                 .and_then(|id| self.playlist.index_of(id)),
             position,
             volume: self.volume,
+            loud: self.loud,
+            volumes: self.volumes.clone(),
             repeat: self.playlist.repeat(),
             shuffle: self.playlist.shuffle(),
             device: self.device.clone(),
             replay_gain: self.replay_gain,
             skip_duplicates: self.skip_duplicates,
             enqueue: self.enqueue,
+            tray: self.tray,
         };
-        let mut result = Ok(());
-        if self.playlist_changed {
-            result = store.save_playlist(self.playlist.items());
-        }
-        if self.saved_state.as_ref() != Some(&state) {
-            result = result.and(store.save_state(&state));
-        }
-        // Once is enough: it would fail again every few seconds.
+        let playlist = self
+            .playlist_changed
+            .then(|| self.playlist.items().to_vec());
+        let changed = self.saved_state.as_ref() != Some(&state);
+        saver.save(changed.then(|| state.clone()), playlist);
         self.playlist_changed = false;
         self.saved_state = Some(state);
-        if let Err(e) = result {
-            self.messages
-                .push(format!("The playlist could not be saved: {e}"));
-        }
     }
 }
 
@@ -629,6 +687,67 @@ mod tests {
     }
 
     #[test]
+    fn muting_never_ends_louder_than_before() {
+        let dir = Dir::new("mute");
+        let device = Some("hw:CARD=DAC,DEV=0".to_owned());
+        {
+            let mut rig = rig(dir.store());
+            let c = &mut rig.controller;
+            assert_eq!(c.volume(), 1.0);
+            c.toggle_mute();
+            c.set_device(device.clone());
+            assert_eq!(c.volume(), 0.0);
+            c.toggle_mute();
+            assert_eq!(c.volume(), 0.3);
+            c.set_volume(0.05);
+            c.toggle_mute();
+            c.toggle_mute();
+            assert_eq!(c.volume(), 0.05);
+            // Dragged down to nothing.
+            for volume in [0.6, 0.3, 0.12, 0.02, 0.0] {
+                c.set_volume(volume);
+            }
+            c.toggle_mute();
+            assert_eq!(c.volume(), 0.12);
+            c.set_volume(0.4);
+            c.toggle_mute();
+        }
+        // Also after a restart.
+        let mut rig = rig(dir.store());
+        assert_eq!(rig.controller.volume(), 0.0);
+        rig.controller.toggle_mute();
+        assert_eq!(rig.controller.volume(), 0.4);
+    }
+
+    #[test]
+    fn every_output_has_its_own_volume() {
+        let dir = Dir::new("volumes");
+        let (one, two) = (Some("one".to_owned()), Some("two".to_owned()));
+        {
+            let mut rig = rig(dir.store());
+            let c = &mut rig.controller;
+            c.set_volume(0.8);
+            c.set_device(one.clone());
+            assert_eq!(c.volume(), 0.3);
+            c.set_volume(1.0);
+            c.set_device(None);
+            assert_eq!(c.volume(), 0.8);
+        }
+        let mut rig = rig(dir.store());
+        let c = &mut rig.controller;
+        c.set_device(one);
+        assert_eq!(c.volume(), 1.0);
+        c.set_device(two);
+        assert_eq!(c.volume(), 0.3);
+        c.set_volume(f32::NAN);
+        assert_eq!(c.volume(), 1.0);
+        for _ in 0..20 {
+            c.set_volume(c.volume() - 0.05);
+        }
+        assert_eq!(c.volume(), 0.0);
+    }
+
+    #[test]
     fn next_previous_and_stop() {
         let mut rig = rig(None);
         let ids = rig.controller.add(pieces(&["a", "b", "c"]), None);
@@ -655,6 +774,22 @@ mod tests {
         rig.sync();
         rig.controller.remove(&set(&[ids[1]]));
         assert_eq!(rig.listen(10), ["a", "d", "c"]);
+    }
+
+    #[test]
+    fn play_next() {
+        for shuffle in [false, true] {
+            let mut rig = rig(None);
+            let ids = rig.controller.add(pieces(&["a", "b", "c", "d", "e"]), None);
+            rig.controller.play(ids[1]);
+            rig.controller.set_shuffle(shuffle);
+            rig.sync();
+            // The current one stays, even if it was chosen as well.
+            rig.controller.play_next(&set(&[ids[4], ids[1], ids[0]]));
+            let heard = rig.listen(10);
+            assert_eq!(heard[..3], ["b", "a", "e"], "{shuffle}");
+            assert_eq!(heard.len(), 5);
+        }
     }
 
     #[test]

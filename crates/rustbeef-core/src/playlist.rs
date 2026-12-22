@@ -285,6 +285,36 @@ impl Playlist {
         }
     }
 
+    /// Puts these behind the current track, which itself stays where it is.
+    pub fn play_next(&mut self, ids: &HashSet<u64>) {
+        let mut ids = ids.clone();
+        if let Some(current) = self.current {
+            ids.remove(&current);
+        }
+        for item in self.items.iter_mut().filter(|item| ids.contains(&item.id)) {
+            item.failed = false;
+        }
+        let to = self.position(1);
+        if !self.shuffle {
+            return self.move_to(&ids, to);
+        }
+        // Only the order changes, not the list.
+        let to = to.min(self.order.len());
+        let (before, after) = self.order.split_at(to);
+        let rest = |part: &[u64]| -> Vec<u64> {
+            let stay = part.iter().filter(|id| !ids.contains(id));
+            stay.copied().collect()
+        };
+        let before = rest(before);
+        let chosen = self.items.iter().map(|item| item.id);
+        let chosen: Vec<u64> = chosen.filter(|id| ids.contains(id)).collect();
+        if let Some(gap) = &mut self.gap {
+            gap.order = before.len();
+        }
+        self.order = [before, chosen, rest(after)].concat();
+        self.next_order = None;
+    }
+
     pub fn sort(&mut self, column: Column, descending: bool) {
         self.revision += 1;
         self.items.sort_by(|a, b| {

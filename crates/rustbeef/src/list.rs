@@ -41,6 +41,8 @@ pub struct Table<'a> {
 #[derive(Default)]
 pub struct Clicked {
     pub play: Option<u64>,
+    /// The selected ones, after the current track.
+    pub play_next: bool,
     pub sort: Option<Column>,
     pub remove: bool,
     pub open_folder: Option<u64>,
@@ -258,6 +260,9 @@ impl Table<'_> {
         response.context_menu(|ui| {
             if ui.button("Play").clicked() {
                 clicked.play = Some(item.id);
+            }
+            if ui.button("Play next").clicked() {
+                clicked.play_next = true;
             }
             if ui.button("Open folder").clicked() {
                 clicked.open_folder = Some(item.id);

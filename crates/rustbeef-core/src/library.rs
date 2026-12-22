@@ -26,8 +26,13 @@ fn has_extension(path: &Path, wanted: &[&str]) -> bool {
     extension.is_some_and(|e| wanted.iter().any(|w| e.eq_ignore_ascii_case(w)))
 }
 
+/// The endings of the files that can be played.
+pub const AUDIO: [&str; 10] = [
+    "mp3", "flac", "ogg", "oga", "wav", "wave", "m4a", "aiff", "aif", "aifc",
+];
+
 pub fn is_audio(path: &Path) -> bool {
-    has_extension(path, &["mp3", "flac", "ogg", "oga", "wav", "wave"])
+    has_extension(path, &AUDIO)
 }
 
 pub fn is_cue(path: &Path) -> bool {

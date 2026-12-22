@@ -1,7 +1,7 @@
 # rustbeef
 
-Simple, fast local music player for Linux with bit-perfect playback, written in Rust: FLAC, WAV, MP3,
-Ogg Vorbis, cue sheets, no gaps between tracks
+Simple, fast local music player for Linux with bit-perfect playback, written in Rust: FLAC, ALAC, WAV,
+AIFF, MP3, AAC, Ogg Vorbis, cue sheets, no gaps between tracks
 
 ![Screenshot](rustbeef.jpg)
 
@@ -9,7 +9,7 @@ rustbeef is a small music player for people who keep their music as files on the
 folder, press play, and that's it. There is one window with one playlist, the controls are where you
 expect them, and nothing needs to be set up first.
 
-It takes the sound seriously: it can send your FLAC and WAV files to the sound device exactly as they
+It takes the sound seriously: it can send your lossless files to the sound device exactly as they
 are, and it always tells you if that is what happens.
 
 It is meant to stay out of the way: it starts quickly, uses very little of the computer while
@@ -41,9 +41,10 @@ What the status bar can say:
 
 | Status bar | Meaning |
 |---|---|
-| `44.1 kHz / 16 bit » device, bit-perfect` | The device gets exactly the numbers in the file |
+| `✓ Bit-perfect: 44.1 kHz / 16 bit » device` | The device gets exactly the numbers in the file |
 | `44.1 kHz / 16 bit » device, volume 30 %` | Sent directly, but the volume changes the numbers |
 | `44.1 kHz / 16 bit » device, converted to 48 kHz` | Sent directly, but the device cannot do 44.1 kHz |
+| `48 kHz / 24 bit » system, not bit-perfect` | rustbeef changes nothing, but the sound server mixes it with other programs |
 | `44.1 kHz / 16 bit » system, converted to 48 kHz` | Shared with other programs, at the rate of the desktop |
 
 See [Bit-perfect playback](#bit-perfect-playback) for how to set it up.
@@ -52,7 +53,7 @@ See [Bit-perfect playback](#bit-perfect-playback) for how to set it up.
 
 **Playing**
 
-- MP3, Ogg Vorbis, FLAC and WAV, without gaps between tracks
+- FLAC, ALAC, WAV, AIFF, MP3, AAC (M4A) and Ogg Vorbis, without gaps between tracks
 - Cue sheets, as separate files or inside a FLAC, with one audio file or one per track; old sheets
   that are not in UTF-8 are read as well
 - Shuffle, and repeat for one track or all
@@ -65,6 +66,7 @@ See [Bit-perfect playback](#bit-perfect-playback) for how to set it up.
   want it twice. Only the path of the file is compared, not its content or tags: a copy of the same
   song in another folder is added as another track
 - Select several tracks, drag them to another place, or sort them by title, artist, album and more
+- *Play next* in the menu of a track puts it, or all selected ones, behind the current track
 - Find tracks as you type
 - Open and save M3U and M3U8 playlists
 - Saved automatically: the next start brings back the playlist, the track and the position
@@ -72,6 +74,7 @@ See [Bit-perfect playback](#bit-perfect-playback) for how to set it up.
 **Window**
 
 - Light and dark mode, following the desktop
+- Icon in the system tray: the music goes on when the window is closed
 - Details of the selected track, the number of tracks and the total time, always in sight
 - Everything important can be done from the keyboard
 
@@ -128,7 +131,18 @@ they are only added. If rustbeef is running already, the open window takes them.
 | Ctrl + F                    | Find (Enter plays the first, Esc ends) |
 | Ctrl + O                    | Add files                             |
 | Ctrl + S                    | Save the playlist                     |
+| Esc                         | Hide the window in the system tray (ends a search first) |
 | Ctrl + Q                    | Quit                                  |
+
+### System tray
+
+Esc and the close button only hide the window, and the music goes on. Click the icon in the tray to
+show or hide the window, click it with the middle button to pause, or use its menu. Starting rustbeef
+again also brings the window back. To quit, press Ctrl + Q or choose *Quit* in one of the menus.
+
+Without the icon, the close button quits and Esc does nothing. That is so if you turn off
+*Menu → Tray icon*, if the desktop has no tray (GNOME needs the AppIndicator extension), and on
+Wayland, where a window cannot hide itself.
 
 ## Bit-perfect playback
 
@@ -140,12 +154,12 @@ To send the files unchanged:
 1. Turn your amplifier or headphones down.
 2. Choose your device in *Menu → Sound output*.
 3. Set the volume of rustbeef to 100 %, and leave *Menu → Even out loudness* off.
-4. Play a FLAC or WAV file. The status bar should say "bit-perfect".
+4. Play a lossless file (FLAC, ALAC, WAV or AIFF). The status bar should say "Bit-perfect", highlighted and with a check mark.
 
 Some things to know:
 
-- **Mind the volume.** The volume of the desktop may not apply any more, so rustbeef turns its own
-  down to 30 % when you choose a device.
+- **Mind the volume.** The volume of the desktop may not apply any more, so rustbeef starts
+  at 30 % with a new device. After that it remembers the volume of every device.
 - No other program can use the device while rustbeef plays. It is free again a few seconds after
   you pause or stop.
 - There is a short pause between two tracks if their sample rates differ. Tracks with the same rate
@@ -169,6 +183,8 @@ context.properties = {
 - If an album is one big file with a cue sheet, a saved M3U playlist always contains the whole album,
   even if you had only some of its tracks in the list. The M3U format cannot name a part of a file.
   The playlist that rustbeef remembers by itself is not affected.
+- HE-AAC, which some internet radio recordings use, is not supported, and neither are files with copy
+  protection.
 - 32-bit files are played with 24 bit, and more than two channels are mixed to stereo.
 - Sorting changes the playlist itself, and there is no undo. To get albums back in order, use
   *Menu → Sort by → File path* (this works if your file names start with track numbers).
