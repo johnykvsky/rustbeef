@@ -163,9 +163,12 @@ context.properties = {
 ## Known limits
 
 - On Wayland, files cannot be dropped into the window. Use the Add buttons.
-- M3U has no way to name a part of a file, so tracks of a cue sheet are saved as the whole sheet.
+- If an album is one big file with a cue sheet, a saved M3U playlist always contains the whole album,
+  even if you had only some of its tracks in the list. The M3U format cannot name a part of a file.
+  The playlist that rustbeef remembers by itself is not affected.
 - 32-bit files are played with 24 bit, and more than two channels are mixed to stereo.
-- Sorting cannot be undone. *Menu → Sort by → File path* usually brings back the order of the albums.
+- Sorting changes the playlist itself, and there is no undo. To get albums back in order, use
+  *Menu → Sort by → File path* (this works if your file names start with track numbers).
 
 ## Development
 
