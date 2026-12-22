@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=rustbeef
+GenericName=Music Player
+Comment=Play music files, cue sheets and playlists
+Exec=@BIN@ %F
+Icon=rustbeef
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;audio;mp3;flac;ogg;cue;playlist;
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/wav;audio/x-wav;audio/vnd.wave;application/x-cue;audio/x-mpegurl;audio/mpegurl;
+StartupNotify=true
+StartupWMClass=rustbeef

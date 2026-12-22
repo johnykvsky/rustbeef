@@ -1,0 +1,23 @@
+[package]
+name = "rustbeef"
+description = "A simple, fast music player for local files, with bit-perfect playback"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[features]
+# Lets the tests draw the window into picture files (make screenshots).
+screenshots = ["egui_kittest/wgpu", "egui_kittest/snapshot"]
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard", "x11", "wayland", "persistence"] }
+egui = "0.38.1"
+egui-phosphor = { version = "0.15.0", features = ["fill"] }
+rfd = "0.18"
+rustbeef-core = { path = "../rustbeef-core" }
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
+
+[dev-dependencies]
+egui_kittest = "0.38.1"
+rustbeef-core = { path = "../rustbeef-core", features = ["silent"] }

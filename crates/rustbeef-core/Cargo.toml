@@ -1,0 +1,27 @@
+[package]
+name = "rustbeef-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[features]
+# A player without sound, for the tests of the window.
+silent = []
+
+[dependencies]
+alsa = "0.11.0"
+audioadapter-buffers = "5.1"
+chardetng = "1.0.0"
+cpal = "0.18.2"
+encoding_rs = "0.8.44"
+rtrb = "0.4.1"
+rubato = "5.1.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "all-meta", "flac", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+thiserror = "2.0.21"
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
+
+[dev-dependencies]
+md-5 = "0.11"
