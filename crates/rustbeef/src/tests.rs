@@ -579,6 +579,89 @@ fn clear_asks_first() {
 }
 
 #[test]
+fn enter_presses_the_default_button() {
+    let mut w = Window::new(songs());
+    // Also when something else had the focus.
+    w.key(CTRL, Key::F);
+    w.click("Menu");
+    w.click("Keyboard shortcuts");
+    assert!(w.harness.get_by_label("Close").is_focused());
+    w.key(NONE, Key::Enter);
+    assert!(w.harness.query_by_label("Close").is_none());
+
+    // Tab goes to the other button.
+    w.click("Menu");
+    w.click("Clear playlist…");
+    w.key(NONE, Key::Tab);
+    assert!(w.harness.get_by_label("Cancel").is_focused());
+    w.key(NONE, Key::Enter);
+    assert!(w.harness.query_by_label("Cancel").is_none());
+    assert_eq!(w.titles().len(), 6);
+
+    w.click("Menu");
+    w.click("Clear playlist…");
+    w.key(NONE, Key::Escape);
+    assert!(w.harness.query_by_label("Cancel").is_none());
+    assert_eq!(w.titles().len(), 6);
+
+    w.click("Menu");
+    w.click("Clear playlist…");
+    w.key(NONE, Key::Enter);
+    assert!(w.titles().is_empty());
+}
+
+#[test]
+fn a_click_in_a_dialog_leaves_enter_to_the_default_button() {
+    let mut w = Window::new(songs());
+    w.click("Menu");
+    w.click("Clear playlist…");
+    let text = "All tracks are removed from the playlist. No music files are deleted.";
+    let pos = w.harness.get_by_label(text).rect().center();
+    for pressed in [true, false] {
+        w.harness.hover_at(pos);
+        w.harness.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: NONE,
+        });
+        w.harness.step();
+    }
+    w.run();
+    assert!(w.harness.get_by_label("Clear").is_focused());
+    // Tab still goes round, in both directions.
+    for modifiers in [NONE, Modifiers::SHIFT] {
+        for button in ["Cancel", "Clear", "Cancel", "Clear"] {
+            w.key(modifiers, Key::Tab);
+            assert!(w.harness.get_by_label(button).is_focused());
+        }
+    }
+    w.key(NONE, Key::Enter);
+    assert!(w.titles().is_empty());
+}
+
+#[test]
+fn a_held_enter_does_not_answer_a_dialog() {
+    let mut w = Window::new(songs());
+    let press = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: NONE,
+    };
+    w.click("Menu");
+    w.harness.get_by_label("Clear playlist…").focus();
+    w.run();
+    for _ in 0..5 {
+        w.harness.event(press.clone());
+        w.run();
+    }
+    w.harness.get_by_label("Cancel");
+    assert_eq!(w.titles().len(), 6);
+}
+
+#[test]
 fn files_are_dropped_and_problems_told() {
     let mut w = Window::new(vec![]);
     let dropped = |path| -> egui::DroppedFileHandle { std::sync::Arc::new(Dropped(path)) };
@@ -593,7 +676,8 @@ fn files_are_dropped_and_problems_told() {
     w.run();
     w.click("1 problem");
     w.harness.get_by_label_contains("/does/not/exist.mp3");
-    w.click("Close");
+    w.click("Copy");
+    w.key(NONE, Key::Enter);
     assert!(w.background.problems().is_empty());
 }
 

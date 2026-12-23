@@ -78,6 +78,8 @@ pub struct App {
     dragged_to: Option<f32>,
     jumped: Option<(Duration, Instant)>,
     dialog: Option<Dialog>,
+    /// Its default button still has to get the focus, so that Enter presses it.
+    dialog_is_new: bool,
     picked: (Sender<Option<Job>>, Receiver<Option<Job>>),
     picking: bool,
     title: String,
@@ -102,6 +104,7 @@ impl App {
             dragged_to: None,
             jumped: None,
             dialog: None,
+            dialog_is_new: false,
             picked: channel(),
             picking: false,
             title: String::new(),
@@ -158,7 +161,7 @@ impl App {
                 Some(Job::Load(path))
                     if !self.background.controller().playlist().items().is_empty() =>
                 {
-                    self.dialog = Some(Dialog::Load(path));
+                    self.open(Dialog::Load(path));
                 }
                 Some(job) => self.background.send(job),
                 None => {}
@@ -417,7 +420,7 @@ impl App {
             .add_enabled(any, egui::Button::new("Clear playlist…"))
             .clicked()
         {
-            self.dialog = Some(Dialog::Clear);
+            self.open(Dialog::Clear);
         }
         ui.menu_button("Sort by", |ui| {
             for (name, column) in [
@@ -478,7 +481,7 @@ impl App {
         }
         ui.separator();
         if ui.button("Keyboard shortcuts").clicked() {
-            self.dialog = Some(Dialog::Shortcuts);
+            self.open(Dialog::Shortcuts);
         }
         if ui.button("Quit").clicked() {
             self.background.quit();
@@ -820,7 +823,7 @@ impl App {
                 .clicked()
             {
                 let problems = std::mem::take(&mut *self.background.problems());
-                self.dialog = Some(Dialog::Problems(problems));
+                self.open(Dialog::Problems(problems));
             }
         }
 
@@ -882,8 +885,37 @@ impl App {
         }
     }
 
+    fn open(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.dialog_is_new = true;
+    }
+
     fn dialogs(&mut self, controller: &mut Controller, ui: &Ui) {
         let Some(dialog) = &self.dialog else { return };
+        let is_new = std::mem::take(&mut self.dialog_is_new);
+        // The key that has opened the dialog must not answer it as well when it is held down.
+        ui.input_mut(|i| {
+            i.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Enter | Key::Space,
+                        repeat: true,
+                        ..
+                    }
+                )
+            });
+        });
+        let default_button = |ui: &mut Ui, text: &str| {
+            let response = ui.button(text);
+            // A click beside the buttons takes the focus away. So does Tab for a moment, on its way.
+            let is_lost =
+                ui.memory(|m| m.focused().is_none()) && !ui.input(|i| i.key_pressed(Key::Tab));
+            if is_new || is_lost {
+                response.request_focus();
+            }
+            response.clicked()
+        };
         let mut done = false;
         let mut load = None;
         let response = egui::Modal::new(Id::unique("dialog")).show(ui.ctx(), |ui| {
@@ -894,7 +926,7 @@ impl App {
                 let mut answer = false;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     done |= ui.button("Cancel").clicked();
-                    answer = ui.button(yes).clicked();
+                    answer = default_button(ui, yes);
                 });
                 done |= answer;
                 answer
@@ -927,7 +959,7 @@ impl App {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        done |= ui.button("Close").clicked();
+                        done |= default_button(ui, "Close");
                         if ui.button("Copy").clicked() {
                             ui.ctx().copy_text(problems.join("\n"));
                         }
@@ -944,7 +976,7 @@ impl App {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        done |= ui.button("Close").clicked();
+                        done |= default_button(ui, "Close");
                         ui.weak(concat!("rustbeef ", env!("CARGO_PKG_VERSION")));
                     });
                 }
