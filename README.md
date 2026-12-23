@@ -1,5 +1,12 @@
 # rustbeef
 
+[![CI](https://github.com/johnykvsky/rustbeef/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/rustbeef/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
+[![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange)](https://www.rust-lang.org)
+[![GUI: egui](https://img.shields.io/badge/GUI-egui-blue)](https://github.com/emilk/egui)
+[![Audio: Symphonia](https://img.shields.io/badge/audio-Symphonia-green)](https://github.com/pdeljanov/Symphonia)
+
 Simple, fast local music player for Linux with bit-perfect playback, written in Rust: FLAC, ALAC, WAV,
 AIFF, MP3, AAC, Ogg Vorbis, cue sheets, no gaps between tracks
 
