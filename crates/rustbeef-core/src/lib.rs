@@ -18,7 +18,7 @@ pub mod store;
 pub mod tags;
 mod text;
 
-pub use controller::Controller;
+pub use controller::{Controller, Folders};
 pub use decode::{AudioInfo, Decoder};
 pub use direct::{Device, devices};
 pub use library::{AUDIO, Scan, scan};

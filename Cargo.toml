@@ -6,7 +6,7 @@ default-members = ["crates/rustbeef"]
 [workspace.package]
 edition = "2024"
 license = "MIT"
-version = "0.0.4"
+version = "0.0.5"
 rust-version = "1.95"
 
 # Decoding and resampling are far too slow to test without optimisation.

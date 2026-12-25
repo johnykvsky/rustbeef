@@ -88,12 +88,20 @@ impl Store {
         &self.dir
     }
 
-    pub fn load_state(&self) -> State {
-        self.load("state.json").unwrap_or_default()
+    /// What is wrong with the file, if anything, is added to `problems`.
+    pub fn load_state(&self, problems: &mut Vec<String>) -> State {
+        self.load("state.json", "settings", problems)
     }
 
-    pub fn load_playlist(&self) -> Vec<Item> {
-        self.load("playlist.json").unwrap_or_default()
+    pub fn load_playlist(&self, problems: &mut Vec<String>) -> Vec<Item> {
+        self.load("playlist.json", "playlist", problems)
+    }
+
+    /// Only looks, before the window is there. Whoever loads the state deals with a damaged one.
+    pub fn wants_tray(&self) -> bool {
+        let state = fs::read(self.dir.join("state.json")).ok();
+        let state = state.and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok());
+        state.unwrap_or_default().tray
     }
 
     pub fn save_state(&self, state: &State) -> io::Result<()> {
@@ -104,17 +112,35 @@ impl Store {
         self.save("playlist.json", items)
     }
 
-    fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+    fn load<T: DeserializeOwned + Default>(
+        &self,
+        name: &str,
+        what: &str,
+        problems: &mut Vec<String>,
+    ) -> T {
         let path = self.dir.join(name);
-        let bytes = fs::read(&path).ok()?;
-        match serde_json::from_slice(&bytes) {
-            Ok(value) => Some(value),
-            Err(_) => {
-                // Do not overwrite what someone may want to repair.
-                let _ = fs::rename(&path, self.dir.join(format!("{name}.broken")));
-                None
-            }
-        }
+        let error = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(value) => return value,
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return T::default(),
+            Err(e) => e.to_string(),
+        };
+        // Do not overwrite what someone may want to repair, nor an older one of these.
+        let aside = (1..)
+            .map(|n| match n {
+                1 => self.dir.join(format!("{name}.broken")),
+                n => self.dir.join(format!("{name}.broken.{n}")),
+            })
+            .find(|aside| fs::symlink_metadata(aside).is_err());
+        let kept = aside.filter(|aside| fs::rename(&path, aside).is_ok());
+        let kept = kept.map(|aside| format!(" It was kept as {}.", aside.display()));
+        problems.push(format!(
+            "The saved {what} could not be read: {error}.{}",
+            kept.unwrap_or_default()
+        ));
+        T::default()
     }
 
     fn save<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> io::Result<()> {
@@ -143,17 +169,33 @@ impl Saver {
         let (jobs, todo) = channel::<Job>();
         let (failed, failures) = channel();
         std::thread::spawn(move || {
-            while let Ok(mut job) = todo.recv() {
-                let mut waiting: Vec<Sender<()>> = job.done.take().into_iter().collect();
+            // What could not be saved is tried again with the next job.
+            let (mut playlist, mut state) = (None, None);
+            let mut failing = false;
+            while let Ok(job) = todo.recv() {
+                let mut waiting = Vec::new();
                 // If the disk is slow, only the last of several counts.
-                while let Ok(newer) = todo.try_recv() {
-                    job.state = newer.state.or(job.state);
-                    job.playlist = newer.playlist.or(job.playlist);
+                for newer in std::iter::once(job).chain(todo.try_iter()) {
+                    state = newer.state.or(state);
+                    playlist = newer.playlist.or(playlist);
                     waiting.extend(newer.done);
                 }
-                let playlist = job.playlist.map(|items| store.save_playlist(&items));
-                let state = job.state.map(|state| store.save_state(&state));
-                if let Some(Err(e)) = playlist.into_iter().chain(state).find(Result::is_err) {
+                let mut error = None;
+                if let Some(items) = &playlist {
+                    match store.save_playlist(items) {
+                        Ok(()) => playlist = None,
+                        Err(e) => error = Some(e),
+                    }
+                }
+                if let Some(now) = &state {
+                    match store.save_state(now) {
+                        Ok(()) => state = None,
+                        Err(e) => error = error.or(Some(e)),
+                    }
+                }
+                // Told once, not at every try.
+                let first = !std::mem::replace(&mut failing, error.is_some());
+                if let Some(e) = error.filter(|_| first) {
                     let _ = failed.send(e);
                 }
                 for done in waiting {
@@ -164,14 +206,13 @@ impl Saver {
         Self { jobs, failures }
     }
 
+    /// Without anything new, only tries again what has failed before.
     pub fn save(&self, state: Option<State>, playlist: Option<Vec<Item>>) {
-        if state.is_some() || playlist.is_some() {
-            let _ = self.jobs.send(Job {
-                state,
-                playlist,
-                done: None,
-            });
-        }
+        let _ = self.jobs.send(Job {
+            state,
+            playlist,
+            done: None,
+        });
     }
 
     /// Returns when everything is on the disk.
@@ -189,15 +230,23 @@ impl Saver {
     }
 }
 
-/// Leaves either the old or the new file, never half of one.
+/// Leaves either the old or the new file, never half of one. Its permissions stay.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // Keep a link a link.
     let path = &path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let old = fs::metadata(path).ok().map(|m| m.permissions());
+    if old.as_ref().is_some_and(fs::Permissions::readonly) {
+        let kind = io::ErrorKind::PermissionDenied;
+        return Err(io::Error::new(kind, "the file is read-only"));
+    }
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(format!(".{}.tmp", std::process::id()));
     let temporary = path.with_file_name(name);
     let result = File::create(&temporary).and_then(|mut file| {
         file.write_all(bytes)?;
+        if let Some(old) = old {
+            file.set_permissions(old)?;
+        }
         file.sync_all()?;
         fs::rename(&temporary, path)
     });

@@ -302,7 +302,7 @@ fn names_that_are_not_text() {
     assert_eq!(good(&list)[0].path, path);
     let store = Store::new(dir.join("state"));
     store.save_playlist(&items).unwrap();
-    assert_eq!(store.load_playlist(), items);
+    assert_eq!(store.load_playlist(&mut vec![]), items);
 }
 
 #[test]
@@ -310,7 +310,10 @@ fn the_session_is_restored() {
     let dir = Dir::new("store");
     let store = Store::new(dir.join("a/b"));
     assert_eq!(
-        (store.load_state(), store.load_playlist()),
+        (
+            store.load_state(&mut vec![]),
+            store.load_playlist(&mut vec![])
+        ),
         (State::default(), vec![])
     );
     dir.add("full.flac", "Album.flac");
@@ -332,13 +335,39 @@ fn the_session_is_restored() {
     };
     store.save_playlist(&items).unwrap();
     store.save_state(&state).unwrap();
-    assert_eq!((store.load_state(), store.load_playlist()), (state, items));
+    assert_eq!(
+        (
+            store.load_state(&mut vec![]),
+            store.load_playlist(&mut vec![])
+        ),
+        (state, items)
+    );
 
     // A damaged file is kept aside instead of being overwritten.
     fs::write(dir.join("a/b/state.json"), "{oops").unwrap();
-    assert_eq!(store.load_state(), State::default());
+    assert_eq!(store.load_state(&mut vec![]), State::default());
     assert_eq!(
         fs::read(dir.join("a/b/state.json.broken")).unwrap(),
         b"{oops"
     );
+}
+
+#[test]
+fn a_saved_list_keeps_its_permissions_and_read_only_ones_stay() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("mode");
+    dir.add("full.flac", "a.flac");
+    let items = good(&dir);
+    let list = dir.write("list.m3u8", "old");
+    let mode = |mode| fs::set_permissions(&list, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o600);
+    m3u::write(&list, &items).unwrap();
+    assert_eq!(
+        fs::metadata(&list).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let before = fs::read(&list).unwrap();
+    mode(0o444);
+    assert!(m3u::write(&list, &[]).is_err());
+    assert_eq!(fs::read(&list).unwrap(), before);
 }

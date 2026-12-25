@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use egui::{
     Align2, CentralPanel, FontId, Frame, Id, Key, Margin, Modifiers, Panel, Rect, RichText,
 };
-use egui::{Role, Sense, TextEdit, Ui, ViewportCommand, WidgetInfo, pos2, vec2};
+use egui::{Event, Role, Sense, TextEdit, Ui, ViewportCommand, WidgetInfo, pos2, vec2};
 use egui_phosphor::{fill, regular as icon};
 use rustbeef_core::{Column, Controller, PlayState, Repeat, ReplayGainMode};
 
@@ -83,6 +83,8 @@ pub struct App {
     picked: (Sender<Option<Job>>, Receiver<Option<Job>>),
     picking: bool,
     title: String,
+    /// Something in the window had the focus, as egui takes it away on Escape before we look.
+    had_focus: bool,
 }
 
 impl App {
@@ -108,6 +110,7 @@ impl App {
             picked: channel(),
             picking: false,
             title: String::new(),
+            had_focus: false,
         }
     }
 
@@ -147,6 +150,7 @@ impl App {
                 self.list(&mut controller, ui);
             });
         self.dialogs(&mut controller, ui);
+        self.had_focus = ui.memory(|m| m.focused().is_some());
 
         if controller.status().state == PlayState::Playing {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -219,6 +223,15 @@ impl App {
             // Exactly these modifiers, so that Shift+Down is not also Down.
             ui.input_mut(|i| i.modifiers.matches_exact(modifiers) && i.consume_key(modifiers, key))
         };
+        // Not again and again while it is held down.
+        let pressed_once = |key: Key| {
+            let is_new = |event: &Event| match event {
+                Event::Key { key: k, repeat, .. } => *k == key && !repeat,
+                _ => false,
+            };
+            let is_new = ui.input(|i| i.events.iter().any(is_new));
+            pressed(Modifiers::NONE, key) && is_new
+        };
         const NONE: Modifiers = Modifiers::NONE;
         const CTRL: Modifiers = Modifiers::COMMAND;
         if pressed(CTRL, Key::F) {
@@ -238,7 +251,7 @@ impl App {
             return;
         }
 
-        if pressed(NONE, Key::Space) {
+        if pressed_once(Key::Space) {
             controller.toggle();
         }
         if pressed(CTRL, Key::ArrowLeft) {
@@ -301,14 +314,14 @@ impl App {
         if pressed(NONE, Key::Delete) {
             self.remove(controller);
         }
-        if pressed(NONE, Key::Enter)
+        if pressed_once(Key::Enter)
             && let Some(id) = self.selection.cursor()
         {
             controller.play(id);
         }
         if pressed(NONE, Key::Escape) && !std::mem::take(&mut self.moving) {
             // One thing after the other.
-            if self.query.is_empty() {
+            if self.query.is_empty() && !self.had_focus {
                 self.background.hide_window();
             }
             self.query.clear();
@@ -471,10 +484,15 @@ impl App {
             controller.set_enqueue(enqueue);
         }
         let mut tray = controller.tray();
-        let response = ui.checkbox(&mut tray, "Tray icon").on_hover_text(
+        let mut response = ui.checkbox(&mut tray, "Tray icon").on_hover_text(
             "The music goes on in the system tray when the window is closed.\n\
              Quit with Ctrl + Q, or from the menu here or of the icon.",
         );
+        if !self.background.can_hide() {
+            response = response.on_hover_text(
+                "On Wayland, the window can hide only if this is on when rustbeef starts.",
+            );
+        }
         if response.clicked() {
             controller.set_tray(tray);
             self.background.show_tray(tray);
@@ -1053,6 +1071,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.background.controller().save();
+        self.background.finish_saving();
     }
 }
 

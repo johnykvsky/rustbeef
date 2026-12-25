@@ -1,42 +1,52 @@
-//! The icon in the system tray: a StatusNotifierItem on D-Bus, which KDE, Cinnamon, XFCE and others
-//! show, and GNOME with an extension.
+//! The icon in the system tray, which KDE, Cinnamon, XFCE and others show, and GNOME with an
+//! extension.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 
-use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{MenuItem, StandardItem};
 use rustbeef_core::Controller;
 
 use crate::background::Background;
 use crate::icon;
+use crate::tray_icon::{Entry, Event, Look, Picture, TrayIcon};
 
+/// The icon, which is removed on drop.
 pub struct Tray {
-    /// Without a tray there is no way back to a hidden window.
+    /// Without a tray there is no way back to a hidden window. False until the desktop has
+    /// answered.
     online: Arc<AtomicBool>,
-    handle: Option<Handle<Icon>>,
+    _icon: Option<TrayIcon>,
 }
 
 impl Tray {
-    /// Fails if the desktop has no tray. Waits for the desktop, so not for the thread that draws.
-    pub fn start(background: Weak<Background>) -> Result<Self, ksni::Error> {
-        let online = Arc::new(AtomicBool::new(true));
-        let icon = Icon {
-            background,
-            online: online.clone(),
-        };
-        Ok(Self {
+    /// Returns at once. The desktop is asked on a thread, as it can be slow.
+    pub fn start(background: Weak<Background>) -> Self {
+        let online = Arc::new(AtomicBool::new(false));
+        let shown = online.clone();
+        let (icon, run) = TrayIcon::new(look(), move |event| tell(event, &shown, &background));
+        std::thread::spawn(move || {
+            if let Err(e) = zbus::block_on(run) {
+                eprintln!("rustbeef: no system tray: {e}");
+            }
+        });
+        Self {
             online,
-            handle: Some(icon.spawn()?),
-        })
+            _icon: Some(icon),
+        }
     }
 
     #[cfg(test)]
     pub fn fake() -> Self {
         Self {
             online: Arc::new(AtomicBool::new(true)),
-            handle: None,
+            _icon: None,
         }
+    }
+
+    /// As if the panel had ended.
+    #[cfg(test)]
+    pub fn lose(&self, background: &Weak<Background>) {
+        tell(Event::Online(false), &self.online, background);
     }
 
     pub fn is_online(&self) -> bool {
@@ -44,100 +54,62 @@ impl Tray {
     }
 }
 
-impl Drop for Tray {
-    fn drop(&mut self) {
-        if let Some(handle) = &self.handle {
-            handle.shutdown();
-        }
+/// Whether the window can hide in the tray. Wayland has no way for that, so with the tray turned
+/// on, this chooses X11 (`XWayland`) there.
+pub fn can_hide(options: &mut eframe::NativeOptions, wants_tray: bool) -> bool {
+    use winit::platform::x11::EventLoopBuilderExtX11;
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if !set("WAYLAND_DISPLAY") && !set("WAYLAND_SOCKET") {
+        return true;
+    }
+    if !wants_tray || !set("DISPLAY") {
+        return false;
+    }
+    options.event_loop_builder = Some(Box::new(|builder| {
+        builder.with_x11();
+    }));
+    true
+}
+
+fn look() -> Look {
+    const SIZE: usize = 64;
+    Look {
+        id: "rustbeef",
+        title: "rustbeef".into(),
+        detail: String::new(),
+        pictures: vec![Picture::from_rgba(SIZE, icon::rgba(SIZE))],
+        menu: vec![
+            Entry::item("show", "Show rustbeef"),
+            Entry::separator(),
+            Entry::item("toggle", "Play / pause"),
+            Entry::item("previous", "Previous"),
+            Entry::item("next", "Next"),
+            Entry::separator(),
+            Entry::item("quit", "Quit"),
+        ],
     }
 }
 
-struct Icon {
-    background: Weak<Background>,
-    online: Arc<AtomicBool>,
-}
-
-impl Icon {
-    fn control(&self, act: impl FnOnce(&mut Controller)) {
-        if let Some(background) = self.background.upgrade() {
-            act(&mut background.controller());
-            background.redraw();
-        }
+fn tell(event: Event, online: &AtomicBool, background: &Weak<Background>) {
+    if let Event::Online(shown) = event {
+        online.store(shown, Relaxed);
     }
-
-    fn window(&self, act: impl FnOnce(&Background)) {
-        if let Some(background) = self.background.upgrade() {
-            act(&background);
-        }
-    }
-}
-
-fn item(label: &str, act: impl Fn(&mut Icon) + Send + 'static) -> MenuItem<Icon> {
-    StandardItem {
-        label: label.into(),
-        activate: Box::new(act),
-        ..Default::default()
-    }
-    .into()
-}
-
-impl ksni::Tray for Icon {
-    fn id(&self) -> String {
-        "rustbeef".into()
-    }
-
-    fn title(&self) -> String {
-        "rustbeef".into()
-    }
-
-    fn category(&self) -> ksni::Category {
-        ksni::Category::ApplicationStatus
-    }
-
-    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        const SIZE: usize = 64;
-        let mut data = icon::rgba(SIZE);
-        for pixel in data.as_chunks_mut::<4>().0 {
-            // To ARGB.
-            pixel.rotate_right(1);
-        }
-        vec![ksni::Icon {
-            width: SIZE as i32,
-            height: SIZE as i32,
-            data,
-        }]
-    }
-
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.window(Background::toggle_window);
-    }
-
-    /// The middle mouse button.
-    fn secondary_activate(&mut self, _x: i32, _y: i32) {
-        self.control(Controller::toggle);
-    }
-
-    fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
-            item("Show rustbeef", |icon| {
-                icon.window(Background::show_window);
-            }),
-            MenuItem::Separator,
-            item("Play / pause", |icon| icon.control(Controller::toggle)),
-            item("Previous", |icon| icon.control(Controller::previous)),
-            item("Next", |icon| icon.control(Controller::next)),
-            MenuItem::Separator,
-            item("Quit", |icon| icon.window(Background::quit)),
-        ]
-    }
-
-    fn watcher_online(&self) {
-        self.online.store(true, Relaxed);
-    }
-
-    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        self.online.store(false, Relaxed);
-        // It may come back.
-        true
+    let Some(background) = background.upgrade() else {
+        return;
+    };
+    let control = |act: fn(&mut Controller)| {
+        act(&mut background.controller());
+        background.redraw();
+    };
+    match event {
+        Event::Online(true) => {}
+        Event::Online(false) => background.tray_gone(),
+        Event::Click => background.toggle_window(),
+        Event::MiddleClick | Event::Menu("toggle") => control(Controller::toggle),
+        Event::Menu("previous") => control(Controller::previous),
+        Event::Menu("next") => control(Controller::next),
+        Event::Menu("show") => background.show_window(),
+        Event::Menu("quit") => background.quit(),
+        Event::Menu(_) => {}
     }
 }

@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use egui::{ViewportCommand, ViewportId};
-use rustbeef_core::{Controller, scan};
+use rustbeef_core::{Controller, Folders, m3u, scan};
 
 use crate::tray::Tray;
 
@@ -21,6 +22,7 @@ pub enum Job {
     },
     /// Replaces the playlist by an M3U.
     Load(PathBuf),
+    /// Does not wait for the others.
     Save(PathBuf),
 }
 
@@ -30,23 +32,29 @@ pub struct Background {
     /// Jobs that are not done yet.
     waiting: AtomicUsize,
     jobs: Mutex<Sender<Job>>,
+    /// The last playlist file that is being written, which waits for the one before.
+    saving: Mutex<Option<JoinHandle<()>>>,
     ctx: egui::Context,
     tray: Mutex<Option<Tray>>,
+    /// Not on Wayland, see `tray::can_hide`.
+    can_hide: bool,
     /// The window is in the tray only.
     hidden: AtomicBool,
     quitting: AtomicBool,
 }
 
 impl Background {
-    pub fn start(controller: Controller, ctx: egui::Context) -> Arc<Self> {
+    pub fn start(controller: Controller, ctx: egui::Context, can_hide: bool) -> Arc<Self> {
         let (jobs, todo) = channel();
         let this = Arc::new(Self {
             controller: Mutex::new(controller),
             problems: Mutex::default(),
             waiting: AtomicUsize::new(0),
             jobs: Mutex::new(jobs),
+            saving: Mutex::default(),
             ctx,
             tray: Mutex::default(),
+            can_hide,
             hidden: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
         });
@@ -71,36 +79,55 @@ impl Background {
         self.waiting.load(Relaxed) > 0
     }
 
-    pub fn send(&self, job: Job) {
+    pub fn send(self: &Arc<Self>, job: Job) {
+        if let Job::Save(path) = job {
+            return self.save(path);
+        }
         self.waiting.fetch_add(1, Relaxed);
         if lock(&self.jobs).send(job).is_err() {
             self.waiting.fetch_sub(1, Relaxed);
         }
     }
 
+    /// Writes the playlist as it is now. The controller is not held meanwhile, or a slow disk
+    /// would stop the window.
+    fn save(self: &Arc<Self>, path: PathBuf) {
+        let items = self.controller().playlist().items().to_vec();
+        let weak = Arc::downgrade(self);
+        let mut saving = lock(&self.saving);
+        let before = saving.take();
+        *saving = Some(std::thread::spawn(move || {
+            if let Some(before) = before {
+                let _ = before.join();
+            }
+            if let Err(e) = m3u::write(&path, &items) {
+                let problem = format!("{}: {e}", path.display());
+                eprintln!("rustbeef: {problem}");
+                if let Some(this) = weak.upgrade() {
+                    this.report([problem]);
+                    this.ctx.request_repaint();
+                }
+            }
+        }));
+    }
+
+    /// Before the program ends.
+    pub fn finish_saving(&self) {
+        let saving = lock(&self.saving).take();
+        if let Some(saving) = saving {
+            let _ = saving.join();
+        }
+    }
+
     /// Files from the file manager or the command line.
-    pub fn open(&self, paths: Vec<PathBuf>) {
+    pub fn open(self: &Arc<Self>, paths: Vec<PathBuf>) {
         let play = !self.controller().enqueue();
         self.send(Job::Add { paths, play });
     }
 
     /// Adds the icon to the tray, or takes it away.
     pub fn show_tray(self: &Arc<Self>, show: bool) {
-        if !show {
-            *lock(&self.tray) = None;
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        std::thread::spawn(move || {
-            let tray = Tray::start(weak.clone());
-            let Some(this) = weak.upgrade() else { return };
-            match tray {
-                // It may be unwanted again by now.
-                Ok(tray) if this.controller().tray() => *lock(&this.tray) = Some(tray),
-                Ok(_) => {}
-                Err(e) => eprintln!("rustbeef: no system tray: {e}"),
-            }
-        });
+        *lock(&self.tray) = show.then(|| Tray::start(Arc::downgrade(self)));
     }
 
     #[cfg(test)]
@@ -110,16 +137,17 @@ impl Background {
 
     /// The music goes on. False if there would be no way back.
     pub fn hide_window(&self) -> bool {
-        // Wayland does not let a window hide.
-        let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-        let can_hide = cfg!(test) || !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"));
         let online = lock(&self.tray).as_ref().is_some_and(Tray::is_online);
-        if !can_hide || !online {
+        if !self.can_hide || !online {
             return false;
         }
         self.hidden.store(true, Relaxed);
         self.window(ViewportCommand::Visible(false));
         true
+    }
+
+    pub fn can_hide(&self) -> bool {
+        self.can_hide
     }
 
     #[cfg(test)]
@@ -151,6 +179,14 @@ impl Background {
         }
         self.window(ViewportCommand::Minimized(false));
         self.window(ViewportCommand::Focus);
+    }
+
+    /// Without the icon there is no way back to a hidden window. One that is not hidden stays
+    /// where it is.
+    pub fn tray_gone(&self) {
+        if self.hidden.load(Relaxed) {
+            self.show_window();
+        }
     }
 
     /// Also works while the window is minimized.
@@ -197,7 +233,8 @@ fn work(background: &Weak<Background>, todo: &Receiver<Job>) {
         let paths = match &job {
             Job::Add { paths, .. } => paths.clone(),
             Job::Load(path) => vec![path.clone()],
-            Job::Save(_) => Vec::new(),
+            // Done at once by `send`.
+            Job::Save(_) => continue,
         };
         // This can take long. The window may be closed meanwhile.
         let found = scan(&paths);
@@ -212,8 +249,11 @@ fn work(background: &Weak<Background>, todo: &Receiver<Job>) {
         );
         match job {
             Job::Add { play, .. } => {
+                let mut folders = Folders::of(&found.items);
+                folders.extend(Folders::of(this.controller().playlist().items()));
+                let folders = Folders::look_up(folders);
                 let mut controller = this.controller();
-                let first = controller.add_new(found.items);
+                let first = controller.add_new(found.items, &folders);
                 if play && let Some(first) = first {
                     controller.play(first);
                 }
@@ -228,10 +268,7 @@ fn work(background: &Weak<Background>, todo: &Receiver<Job>) {
                 controller.clear();
                 controller.add(found.items, None);
             }
-            Job::Save(path) => {
-                let result = this.controller().save_m3u(&path);
-                this.report(result.err().map(|e| format!("{}: {e}", path.display())));
-            }
+            Job::Save(_) => {}
         }
         this.waiting.fetch_sub(1, Relaxed);
         this.ctx.request_repaint();

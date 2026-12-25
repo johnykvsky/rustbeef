@@ -467,7 +467,7 @@ mod tests {
         };
         let mut controller = Controller::new(Player::silent(), None);
         controller.add(vec![track("One"), track("Two")], None);
-        let background = Background::start(controller, egui::Context::default());
+        let background = Background::start(controller, egui::Context::default(), true);
         let private = Bus::start();
         let server = {
             let (builder, weak) = (private.connect(), Arc::downgrade(&background));
@@ -504,15 +504,24 @@ mod tests {
         assert_eq!(*all["xesam:trackNumber"], Variant::from(7i32));
         assert!(all["xesam:url"].to_string().contains("file:///"));
 
-        let mut jumps = block_on(player.receive_signal("Seeked")).unwrap();
+        let mut signals = block_on(player.receive_signal("Seeked")).unwrap();
+        let (tell, jumps) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Some(signal) = block_on(signals.next()) {
+                let to: i64 = signal.body().deserialize().unwrap();
+                if tell.send(to).is_err() {
+                    return;
+                }
+            }
+        });
         let position = || block_on(player.get_property::<i64>("Position")).unwrap();
         block_on(player.call_method("Seek", &(8_000_000i64))).unwrap();
-        let to: i64 = block_on(jumps.next())
-            .unwrap()
-            .body()
-            .deserialize()
-            .unwrap();
-        assert!((8_000_000..10_000_000).contains(&to), "{to}");
+        // On a busy computer the playback itself can jump a little, which is told as well.
+        until("told about the jump", || {
+            jumps
+                .try_iter()
+                .any(|to| (8_000_000..10_000_000).contains(&to))
+        });
         let id = |n: u64| {
             let id = background.controller().playlist().items()[n as usize].id;
             track_path(id)

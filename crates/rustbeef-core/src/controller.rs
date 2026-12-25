@@ -1,11 +1,12 @@
 //! The playlist and the player together: everything a user interface needs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use crate::ReplayGainMode;
-use crate::m3u;
+use crate::decode::Decoder;
 use crate::player::{Event, PlayState, Player, Status};
 use crate::playlist::{Column, Item, Playlist, Repeat};
 use crate::store::{CAREFUL_VOLUME, Saver, State, Store};
@@ -15,6 +16,8 @@ const RESTART_AFTER: Duration = Duration::from_secs(3);
 /// Below this, a volume is not worth going back to: the slider only passes there on its way to 0.
 const AUDIBLE: f32 = 0.1;
 const SAVE_EVERY: Duration = Duration::from_secs(10);
+/// After so many tracks in a row that cannot be played, the drive with the music is likely gone.
+const GIVE_UP_AFTER: usize = 20;
 
 pub struct Controller {
     player: Player,
@@ -27,6 +30,14 @@ pub struct Controller {
     active: bool,
     /// Where the current track was started.
     started_at: Duration,
+    /// Where a restored track goes on once its file is there again.
+    resume_at: Option<(u64, Duration)>,
+    /// Tracks that failed since the last one that was heard.
+    failed_in_a_row: Vec<u64>,
+    /// Other tracks that failed. Their files may come back.
+    failed_before: HashSet<u64>,
+    /// Told which of them can be opened again.
+    looking: Option<Receiver<Vec<u64>>>,
     volume: f32,
     /// Before it was muted.
     loud: f32,
@@ -47,8 +58,14 @@ pub struct Controller {
 impl Controller {
     /// Restores the last session from the store, paused.
     pub fn new(player: Player, store: Option<Store>) -> Self {
-        let state = store.as_ref().map(Store::load_state).unwrap_or_default();
-        let items = store.as_ref().map(Store::load_playlist).unwrap_or_default();
+        let mut messages = Vec::new();
+        let (state, items) = match &store {
+            Some(store) => (
+                store.load_state(&mut messages),
+                store.load_playlist(&mut messages),
+            ),
+            None => Default::default(),
+        };
         let mut playlist = Playlist::default();
         let ids = playlist.insert(items, None);
         playlist.set_repeat(state.repeat);
@@ -59,6 +76,10 @@ impl Controller {
             heard: None,
             active: false,
             started_at: Duration::ZERO,
+            resume_at: None,
+            failed_in_a_row: Vec::new(),
+            failed_before: HashSet::new(),
+            looking: None,
             volume: 1.0,
             loud: state.loud.clamp(0.0, 1.0),
             volumes: state.volumes,
@@ -71,7 +92,7 @@ impl Controller {
             saved_state: None,
             saved_at: Instant::now(),
             playlist_changed: false,
-            messages: Vec::new(),
+            messages,
         };
         this.set_volume(state.volume);
         this.player.set_replay_gain(this.replay_gain);
@@ -120,6 +141,8 @@ impl Controller {
                     if let Some(item) = self.playlist.get(id) {
                         self.playing = Some(item.clone());
                     }
+                    self.failed_before.extend(self.failed_in_a_row.drain(..));
+                    self.look_for_failed();
                     self.update_next();
                 }
                 Event::Finished => {
@@ -131,7 +154,14 @@ impl Controller {
                 Event::CannotPlay(id, e) => {
                     self.failed(id, &e);
                     if self.playing.as_ref().is_some_and(|item| item.id == id) {
-                        self.go_on();
+                        if self.started_at > Duration::ZERO {
+                            // It waits for its file, so that the place in it is not lost.
+                            self.resume_at = Some((id, self.started_at));
+                            self.active = false;
+                            self.playing = None;
+                        } else {
+                            self.go_on();
+                        }
                     }
                 }
                 Event::TrackError(id, e) => {
@@ -141,6 +171,7 @@ impl Controller {
                 Event::OutputError(e) => self.messages.push(e),
             }
         }
+        self.take_found();
         if self.saved_at.elapsed() >= SAVE_EVERY || self.playlist_changed {
             self.save_soon();
         }
@@ -157,16 +188,74 @@ impl Controller {
                 .push(format!("{}: {error}", item.path.display()));
         }
         self.playlist.set_failed(id, true);
+        if !self.failed_in_a_row.contains(&id) {
+            self.failed_in_a_row.push(id);
+        }
+    }
+
+    fn gives_up(&self) -> bool {
+        self.failed_in_a_row.len() >= GIVE_UP_AFTER
+    }
+
+    /// Looks on a thread which failed tracks can be opened again: a drive may be back.
+    fn look_for_failed(&mut self) {
+        if self.failed_before.is_empty() || self.looking.is_some() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.failed_before);
+        let items = self.playlist.items().iter();
+        let failed: Vec<(u64, PathBuf)> = items
+            .filter(|item| item.failed && ids.contains(&item.id))
+            .map(|item| (item.id, item.path.clone()))
+            .collect();
+        self.failed_before = failed.iter().map(|(id, _)| *id).collect();
+        let (tell, looking) = channel();
+        self.looking = Some(looking);
+        std::thread::spawn(move || {
+            let found = failed.into_iter();
+            let found = found.filter(|(_, path)| Decoder::open(path).is_ok());
+            let _ = tell.send(found.map(|(id, _)| id).collect());
+        });
+    }
+
+    fn take_found(&mut self) {
+        let found = match self.looking.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(found) => found.unwrap_or_default(),
+        };
+        self.looking = None;
+        for id in &found {
+            self.failed_before.remove(id);
+            self.playlist.set_failed(*id, false);
+        }
+        if !found.is_empty() {
+            self.update_next();
+        }
     }
 
     fn go_on(&mut self) {
-        match self.playlist.next_after_end() {
-            Some(id) if self.active => self.start(id, Duration::ZERO, false),
-            _ => {
-                self.playing = None;
-                self.started_at = Duration::ZERO;
-            }
+        let next = self.playlist.next_after_end();
+        if let Some(id) = next
+            && self.active
+            && !self.gives_up()
+        {
+            return self.start(id, Duration::ZERO, false);
         }
+        if self.active && self.gives_up() {
+            self.messages.push(format!(
+                "Stopped, because {GIVE_UP_AFTER} tracks in a row could not be played. \
+                 Is the drive with the music connected?"
+            ));
+        }
+        // Back to where the trouble began.
+        if let Some(&first) = self.failed_in_a_row.first()
+            && let Some(current) = self.playlist.current()
+            && self.failed_in_a_row.contains(&current)
+        {
+            self.playlist.set_current(first);
+        }
+        self.playing = None;
+        self.started_at = Duration::ZERO;
     }
 
     fn start(&mut self, id: u64, at: Duration, paused: bool) {
@@ -180,6 +269,7 @@ impl Controller {
         }
         self.active = !paused;
         self.started_at = at;
+        self.resume_at = None;
         self.playlist.set_current(id);
         self.playing = Some(item);
         self.update_next();
@@ -188,14 +278,28 @@ impl Controller {
     fn update_next(&mut self) {
         let next = self.playlist.next_after_end();
         let track = next
+            .filter(|_| !self.gives_up())
             .and_then(|id| self.playlist.get(id))
             .map(Item::to_track);
         self.player.set_next(track);
     }
 
     pub fn play(&mut self, id: u64) {
-        self.playlist.set_failed(id, false);
+        self.try_again(id);
         self.start(id, Duration::ZERO, false);
+    }
+
+    /// Someone asks for this track, whatever has failed before.
+    fn try_again(&mut self, id: u64) {
+        self.failed_before.extend(self.failed_in_a_row.drain(..));
+        self.failed_before.remove(&id);
+        self.playlist.set_failed(id, false);
+    }
+
+    /// The current track, if it still waits for its file.
+    fn waiting(&self) -> Option<(u64, Duration)> {
+        self.resume_at
+            .filter(|(id, _)| self.playlist.current() == Some(*id))
     }
 
     /// Pauses, goes on, or starts at the current or the first track.
@@ -207,7 +311,12 @@ impl Controller {
                 self.player.resume();
             }
             PlayState::Stopped => {
-                if let Some(id) = self
+                if let Some((id, at)) = self.waiting() {
+                    self.try_again(id);
+                    self.start(id, at, true);
+                    self.active = true;
+                    self.player.resume();
+                } else if let Some(id) = self
                     .playlist
                     .current()
                     .or_else(|| self.playlist.next_track())
@@ -233,13 +342,17 @@ impl Controller {
 
     pub fn stop(&mut self) {
         self.player.stop();
+        self.resume_at = None;
         self.playing = None;
         self.active = false;
         self.started_at = Duration::ZERO;
     }
 
     pub fn next(&mut self) {
-        if let Some(id) = self.playlist.next_track() {
+        let failed = |id: &u64| self.playlist.get(*id).is_some_and(|item| item.failed);
+        let current = self.playlist.current().filter(failed);
+        // If nothing else is left, a failed one may work again.
+        if let Some(id) = self.playlist.next_track().or(current) {
             self.play(id);
         }
     }
@@ -267,6 +380,10 @@ impl Controller {
     }
 
     fn keep_volume(&mut self, volume: f32) {
+        // Other programs can send anything, and nonsense must not be loud.
+        if !volume.is_finite() {
+            return;
+        }
         self.volume = match volume {
             // Steps do not add up exactly, but only 0 is silent and only 1 changes nothing.
             v if v < 0.0005 => 0.0,
@@ -372,11 +489,14 @@ impl Controller {
 
     /// Adds items at the end, but none twice if duplicates are skipped. Returns the id of the
     /// first one, which may have been in the playlist before.
-    pub fn add_new(&mut self, mut items: Vec<Item>) -> Option<u64> {
+    pub fn add_new(&mut self, mut items: Vec<Item>, folders: &Folders) -> Option<u64> {
         if !self.skip_duplicates {
             return self.add(items, None).first().copied();
         }
-        let mut known = Known::default();
+        let mut known = Known {
+            places: HashMap::new(),
+            folders,
+        };
         for item in self.playlist.items() {
             known.insert(item);
         }
@@ -413,6 +533,7 @@ impl Controller {
 
     /// These are played after the current track.
     pub fn play_next(&mut self, ids: &HashSet<u64>) {
+        self.failed_before.extend(self.failed_in_a_row.drain(..));
         self.playlist.play_next(ids);
         self.changed();
     }
@@ -420,10 +541,6 @@ impl Controller {
     pub fn sort(&mut self, column: Column, descending: bool) {
         self.playlist.sort(column, descending);
         self.changed();
-    }
-
-    pub fn save_m3u(&self, path: &Path) -> std::io::Result<()> {
-        m3u::write(path, self.playlist.items())
     }
 
     fn changed(&mut self) {
@@ -445,6 +562,7 @@ impl Controller {
         let status = self.status();
         let position = match self.playlist.current() {
             None => Duration::ZERO,
+            Some(_) if let Some((_, at)) = self.waiting() => at,
             // The player may not have got to it yet.
             current if status.track != current => self.started_at,
             _ => status.position,
@@ -480,33 +598,47 @@ impl Controller {
 type Place = (PathBuf, u64, Option<u64>);
 
 /// Tracks by their place. A copy of a file in another folder is another track.
-#[derive(Default)]
-struct Known {
+struct Known<'a> {
     places: HashMap<Place, u64>,
-    /// The real folders, because asking the disk for every file would take long.
-    folders: HashMap<PathBuf, PathBuf>,
+    folders: &'a Folders,
 }
 
-impl Known {
+/// Folders and what they really are, if they can be reached in several ways. Asking the disk for
+/// that can take long, so it is done before the controller is needed.
+#[derive(Default)]
+pub struct Folders(HashMap<PathBuf, PathBuf>);
+
+impl Folders {
+    /// The folders of these items.
+    pub fn of(items: &[Item]) -> HashSet<PathBuf> {
+        let folders = items.iter().filter_map(|item| item.path.parent());
+        folders.map(PathBuf::from).collect()
+    }
+
+    /// Asks the disk.
+    pub fn look_up(folders: HashSet<PathBuf>) -> Self {
+        let real = |folder: PathBuf| Some((folder.clone(), folder.canonicalize().ok()?));
+        Self(folders.into_iter().filter_map(real).collect())
+    }
+}
+
+impl Known<'_> {
     fn insert(&mut self, item: &Item) {
         let place = self.place(item);
         self.places.entry(place).or_insert(item.id);
     }
 
-    fn find(&mut self, item: &Item) -> Option<u64> {
+    fn find(&self, item: &Item) -> Option<u64> {
         let place = self.place(item);
         self.places.get(&place).copied()
     }
 
     /// The same for a folder that was reached in another way.
-    fn place(&mut self, item: &Item) -> Place {
+    fn place(&self, item: &Item) -> Place {
         let path = match (item.path.parent(), item.path.file_name()) {
             (Some(folder), Some(name)) => {
-                if !self.folders.contains_key(folder) {
-                    let real = folder.canonicalize().unwrap_or_else(|_| folder.to_owned());
-                    self.folders.insert(folder.to_owned(), real);
-                }
-                self.folders[folder].join(name)
+                let real = self.folders.0.get(folder);
+                real.map_or(folder, PathBuf::as_path).join(name)
             }
             _ => item.path.clone(),
         };
@@ -542,6 +674,12 @@ mod tests {
     }
 
     impl Rig {
+        fn add_new(&mut self, items: Vec<Item>) -> Option<u64> {
+            let mut folders = Folders::of(self.controller.playlist().items());
+            folders.extend(Folders::of(&items));
+            self.controller.add_new(items, &Folders::look_up(folders))
+        }
+
         fn sync(&mut self) {
             // The player does something, the controller answers, and the player does that.
             for _ in 0..3 {
@@ -639,27 +777,25 @@ mod tests {
             start,
             ..piece(title)
         };
-        let first = rig.controller.add_new(vec![piece("a")]).unwrap();
-        assert_eq!(rig.controller.add_new(vec![piece("a")]), Some(first));
+        let first = rig.add_new(vec![piece("a")]).unwrap();
+        assert_eq!(rig.add_new(vec![piece("a")]), Some(first));
         // The same file by another way, and twice at once.
         let mut other_way = piece("a");
         other_way.path = fixture("../fixtures/full.flac");
-        let again = rig
-            .controller
-            .add_new(vec![other_way, part("b", 5), part("b", 5)]);
+        let again = rig.add_new(vec![other_way, part("b", 5), part("b", 5)]);
         assert_eq!(again, Some(first));
         // A new one before a known one.
-        let new = rig.controller.add_new(vec![part("c", 6), piece("a")]);
+        let new = rig.add_new(vec![part("c", 6), piece("a")]);
         let titles = |rig: &Rig| -> Vec<String> {
             let items = rig.controller.playlist().items();
             items.iter().map(|item| item.title.clone()).collect()
         };
         assert_eq!(titles(&rig), ["a", "b", "c"]);
         assert_eq!(new, Some(rig.controller.playlist().items()[2].id));
-        assert_eq!(rig.controller.add_new(vec![]), None);
+        assert_eq!(rig.add_new(vec![]), None);
 
         rig.controller.set_skip_duplicates(false);
-        let new = rig.controller.add_new(vec![piece("a")]);
+        let new = rig.add_new(vec![piece("a")]);
         assert_eq!(titles(&rig), ["a", "b", "c", "a"]);
         assert_ne!(new, Some(first));
     }
@@ -676,13 +812,13 @@ mod tests {
         };
         let read = |path: &PathBuf| crate::scan(std::slice::from_ref(path)).items;
         let (one, two) = (copy("one"), copy("two"));
-        rig(dir.store()).controller.add_new(read(&one)).unwrap();
+        rig(dir.store()).add_new(read(&one)).unwrap();
         // Also after a restart.
         let mut rig = rig(dir.store());
         let first = rig.controller.playlist().items()[0].id;
-        assert_eq!(rig.controller.add_new(read(&one)), Some(first));
+        assert_eq!(rig.add_new(read(&one)), Some(first));
         assert_eq!(rig.controller.playlist().items().len(), 1);
-        assert_ne!(rig.controller.add_new(read(&two)), Some(first));
+        assert_ne!(rig.add_new(read(&two)), Some(first));
         assert_eq!(rig.controller.playlist().items().len(), 2);
     }
 
@@ -739,8 +875,11 @@ mod tests {
         assert_eq!(c.volume(), 1.0);
         c.set_device(two);
         assert_eq!(c.volume(), 0.3);
-        c.set_volume(f32::NAN);
-        assert_eq!(c.volume(), 1.0);
+        // Nonsense from another program changes nothing.
+        for nonsense in [f32::NAN, f32::INFINITY] {
+            c.set_volume(nonsense);
+            assert_eq!(c.volume(), 0.3);
+        }
         for _ in 0..20 {
             c.set_volume(c.volume() - 0.05);
         }
@@ -897,5 +1036,176 @@ mod tests {
         assert_eq!(rig.controller.take_messages().len(), 1);
         rig.controller.next();
         assert_eq!(rig.listen(10), ["a"]);
+    }
+
+    /// Lets the player try, and the threads look, until nothing plays any more.
+    fn settle(rig: &mut Rig) {
+        for _ in 0..200 {
+            rig.sync();
+            pull(&rig.output);
+        }
+    }
+
+    #[test]
+    fn a_drive_that_is_gone_and_comes_back() {
+        for shuffle in [false, true] {
+            let dir = Dir::new(&format!("drive-{shuffle}"));
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let away = |i: usize| Item {
+                path: dir.0.join(format!("{i}.flac")),
+                ..piece(&i.to_string())
+            };
+            let mut rig = rig(None);
+            let ids = rig.controller.add((0..60).map(away).collect(), None);
+            rig.controller.set_shuffle(shuffle);
+            rig.controller.play(ids[0]);
+            settle(&mut rig);
+            assert_eq!(rig.controller.status().state, PlayState::Stopped);
+            // Not one for every track.
+            let messages = rig.controller.take_messages();
+            assert_eq!(messages.len(), GIVE_UP_AFTER + 1);
+            assert!(messages[GIVE_UP_AFTER].contains("connected?"));
+            assert_eq!(rig.controller.playlist().current(), Some(ids[0]));
+
+            for i in 0..60 {
+                std::fs::copy(fixture("full.flac"), dir.0.join(format!("{i}.flac"))).unwrap();
+            }
+            rig.controller.toggle();
+            let start = Instant::now();
+            while rig.controller.playlist().items().iter().any(|i| i.failed) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                rig.sync();
+            }
+            assert_eq!(rig.controller.playing().unwrap().title, "0");
+            assert_eq!(rig.listen(100).len(), 60, "{shuffle}");
+        }
+    }
+
+    #[test]
+    fn a_short_list_can_be_tried_again_with_next() {
+        let dir = Dir::new("again");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("a.flac");
+        let mut rig = rig(None);
+        let item = Item {
+            path: path.clone(),
+            ..piece("a")
+        };
+        let ids = rig.controller.add(vec![item, missing("x")], None);
+        rig.controller.play(ids[0]);
+        settle(&mut rig);
+        assert_eq!(rig.controller.playlist().current(), Some(ids[0]));
+        std::fs::copy(fixture("full.flac"), path).unwrap();
+        rig.controller.next();
+        assert_eq!(rig.listen(10), ["a"]);
+    }
+
+    #[test]
+    fn a_deleted_album_does_not_end_the_music_for_good() {
+        let mut rig = rig(None);
+        let mut items = vec![piece("a")];
+        items.extend((0..GIVE_UP_AFTER + 5).map(|_| missing("x")));
+        items.push(piece("b"));
+        let ids = rig.controller.add(items, None);
+        rig.controller.play(ids[0]);
+        assert_eq!(rig.listen(10), ["a"]);
+        // What was heard last is still the current one.
+        assert_eq!(rig.controller.playlist().current(), Some(ids[0]));
+        rig.controller.next();
+        // The other missing ones are skipped first.
+        rig.sync();
+        rig.sync();
+        assert_eq!(rig.listen(10), ["b"]);
+    }
+
+    #[test]
+    fn the_place_is_kept_until_the_file_is_back() {
+        let dir = Dir::new("place");
+        let store = dir.store().unwrap();
+        let path = dir.0.join("a.flac");
+        let item = Item {
+            path: path.clone(),
+            end: None,
+            ..piece("a")
+        };
+        let at = Duration::from_secs(1);
+        store.save_playlist(&[item, piece("b")]).unwrap();
+        let state = State {
+            current: Some(0),
+            position: at,
+            ..Default::default()
+        };
+        store.save_state(&state).unwrap();
+        {
+            let mut rig = rig(Some(store.clone()));
+            rig.sync();
+            // Trying in vain changes nothing either.
+            rig.controller.toggle();
+            rig.sync();
+            assert_eq!(rig.controller.status().state, PlayState::Stopped);
+            assert_eq!(rig.controller.take_messages().len(), 2);
+        }
+        assert_eq!(store.load_state(&mut Vec::new()).position, at);
+
+        let mut rig = rig(Some(store));
+        rig.sync();
+        std::fs::copy(fixture("full.flac"), path).unwrap();
+        rig.controller.toggle();
+        rig.sync();
+        let status = rig.controller.status();
+        assert_eq!((status.state, status.position), (PlayState::Playing, at));
+        assert_eq!(rig.listen(10), ["a", "b"]);
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_tried_again() {
+        let dir = Dir::new("full");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        {
+            let mut rig = rig(dir.store());
+            set_mode(&dir.0, 0o555);
+            rig.controller.add(pieces(&["a", "b"]), None);
+            for _ in 0..3 {
+                rig.controller.save();
+                rig.sync();
+            }
+            set_mode(&dir.0, 0o755);
+            assert_eq!(rig.controller.take_messages().len(), 1);
+        }
+        let mut problems = Vec::new();
+        let saved = dir.store().unwrap().load_playlist(&mut problems);
+        assert_eq!((saved.len(), problems.len()), (2, 0));
+    }
+
+    #[test]
+    fn a_playlist_that_cannot_be_read_is_told_and_kept() {
+        let dir = Dir::new("unreadable");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let list = dir.0.join("playlist.json");
+        for text in ["[one", "[two"] {
+            std::fs::write(&list, text).unwrap();
+            let mut rig = rig(dir.store());
+            let messages = rig.controller.take_messages();
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].contains("playlist.json.broken"), "{messages:?}");
+        }
+        std::fs::write(&list, "[three").unwrap();
+        set_mode(&list, 0);
+        {
+            let mut rig = rig(dir.store());
+            assert_eq!(rig.controller.take_messages().len(), 1);
+            rig.controller.add(pieces(&["a"]), None);
+        }
+        let third = dir.0.join("playlist.json.broken.3");
+        set_mode(&third, 0o600);
+        assert_eq!(std::fs::read(third).unwrap(), b"[three");
+        let read = |name: &str| std::fs::read(dir.0.join(name)).unwrap();
+        assert_eq!(read("playlist.json.broken"), b"[one");
+        assert_eq!(read("playlist.json.broken.2"), b"[two");
     }
 }

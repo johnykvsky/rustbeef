@@ -1,8 +1,9 @@
 //! Colors for light and dark mode, and fonts.
 
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use egui::epaint::text::{FallbackRequest, FontProvider};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Theme, ThemePreference};
 use egui::{
@@ -102,6 +103,7 @@ pub fn follow_desktop(ctx: &egui::Context) {
 
 pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
+    ctx.add_font_provider(system_fonts());
     for (theme, p) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] {
         let mut v = match theme {
             Theme::Light => egui::Visuals::light(),
@@ -181,6 +183,17 @@ fn fonts() -> FontDefinitions {
             .insert(FontFamily::Name(name.into()), vec![name.into()]);
     }
     fonts
+}
+
+/// Finds characters that our fonts lack, such as Chinese, in the fonts of the system. Listing
+/// those is slow and rarely needed, so it starts with the first such character.
+fn system_fonts() -> Arc<dyn FontProvider> {
+    let fonts = OnceLock::new();
+    Arc::new(move |request: &FallbackRequest<'_>| {
+        fonts
+            .get_or_init(egui_system_font_provider::SystemFontProvider::new)
+            .font_for(request)
+    })
 }
 
 struct Font {

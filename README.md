@@ -77,6 +77,8 @@ See [Bit-perfect playback](#bit-perfect-playback) for how to set it up.
 - Find tracks as you type
 - Open and save M3U and M3U8 playlists
 - Saved automatically: the next start brings back the playlist, the track and the position
+- If the drive with the music is not connected, rustbeef stops after 20 tracks that cannot be played,
+  and goes on once the drive is back
 
 **Window**
 
@@ -148,8 +150,10 @@ show or hide the window, click it with the middle button to pause, or use its me
 again also brings the window back. To quit, press Ctrl + Q or choose *Quit* in one of the menus.
 
 Without the icon, the close button quits and Esc does nothing. That is so if you turn off
-*Menu → Tray icon*, if the desktop has no tray (GNOME needs the AppIndicator extension), and on
-Wayland, where a window cannot hide itself.
+*Menu → Tray icon*, or if the desktop has no tray (GNOME needs the AppIndicator extension).
+
+A window cannot hide itself on Wayland, so with the tray icon turned on, rustbeef runs through
+XWayland there. After turning the icon on, start rustbeef again.
 
 ## Bit-perfect playback
 
@@ -186,7 +190,7 @@ context.properties = {
 
 ## Known limits
 
-- On Wayland, files cannot be dropped into the window. Use the Add buttons.
+- On Wayland without the tray icon, files cannot be dropped into the window. Use the Add buttons.
 - If an album is one big file with a cue sheet, a saved M3U playlist always contains the whole album,
   even if you had only some of its tracks in the list. The M3U format cannot name a part of a file.
   The playlist that rustbeef remembers by itself is not affected.

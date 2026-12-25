@@ -12,6 +12,7 @@ mod system_theme;
 mod tests;
 mod theme;
 mod tray;
+mod tray_icon;
 mod widgets;
 
 use std::path::PathBuf;
@@ -77,7 +78,7 @@ fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     system_theme::start();
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("rustbeef")
             .with_app_id("rustbeef")
@@ -90,15 +91,20 @@ fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 height: 64,
             }),
         persistence_path: store.as_ref().map(|store| store.dir().join("window.ron")),
+        // Added by the theme when it is needed.
+        system_font_fallback: false,
         ..Default::default()
     };
+    // Controller reads it later, but the kind of window is chosen now.
+    let wants_tray = store.as_ref().is_none_or(|store| store.wants_tray());
+    let can_hide = tray::can_hide(&mut options, wants_tray);
     eframe::run_native(
         "rustbeef",
         options,
         Box::new(move |cc| {
             system_theme::set_egui_context(&cc.egui_ctx);
             let controller = Controller::new(Player::new(), store);
-            let background = Background::start(controller, cc.egui_ctx.clone());
+            let background = Background::start(controller, cc.egui_ctx.clone(), can_hide);
             if !paths.is_empty() {
                 background.open(paths);
             }

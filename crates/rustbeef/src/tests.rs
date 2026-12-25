@@ -3,6 +3,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Event, Key, Modifiers, PointerButton, pos2};
@@ -90,10 +91,14 @@ impl Window {
     }
 
     fn with(builder: egui_kittest::HarnessBuilder<App>, items: Vec<Item>) -> Self {
+        Self::build(builder, items, true)
+    }
+
+    fn build(builder: egui_kittest::HarnessBuilder<App>, items: Vec<Item>, can_hide: bool) -> Self {
         let ctx = egui::Context::default();
         let mut controller = Controller::new(Player::silent(), None);
         controller.add(items, None);
-        let background = Background::start(controller, ctx.clone());
+        let background = Background::start(controller, ctx.clone(), can_hide);
         let app = App::new(background.clone(), &ctx);
         let mut ready = false;
         let harness = builder.with_step_dt(1.0 / 60.0).build_ui_state(
@@ -509,6 +514,26 @@ fn escape_hides_the_window_only_if_there_is_a_tray() {
 }
 
 #[test]
+fn closing_quits_where_windows_cannot_hide() {
+    let w = Window::build(Harness::builder(), songs(), false);
+    w.background.use_tray(Tray::fake());
+    assert!(!w.background.close_to_tray());
+    assert!(!w.background.is_hidden());
+}
+
+#[test]
+fn a_hidden_window_comes_back_when_the_tray_is_gone() {
+    let w = Window::new(songs());
+    let (tray, panel) = (Tray::fake(), Tray::fake());
+    panel.lose(&Arc::downgrade(&w.background));
+    assert!(!panel.is_online());
+    w.background.use_tray(tray);
+    assert!(w.background.close_to_tray());
+    panel.lose(&Arc::downgrade(&w.background));
+    assert!(!w.background.is_hidden());
+}
+
+#[test]
 fn play_next_from_the_menu() {
     let mut w = Window::new(songs());
     w.double_click_row("Low Tide");
@@ -835,4 +860,62 @@ fn a_device_is_used_directly_and_the_status_bar_says_what_happens() {
     window.click("System (shared with other programs)");
     assert_eq!(window.controller().device(), None);
     window.until("shared again", |window| !direct(window));
+}
+
+#[test]
+fn escape_leaves_an_empty_search_before_it_hides_the_window() {
+    let mut w = Window::new(songs());
+    w.background.use_tray(Tray::fake());
+    w.key(Modifiers::COMMAND, Key::F);
+    w.key(NONE, Key::Escape);
+    assert!(!w.background.is_hidden());
+    w.key(NONE, Key::Escape);
+    assert!(w.background.is_hidden());
+}
+
+#[test]
+fn a_held_space_pauses_once() {
+    let mut w = Window::new(songs());
+    w.double_click_row("Low Tide");
+    w.until("playing", |w| w.state() == PlayState::Playing);
+    // egui itself finds out that the later ones are repeats.
+    let press = |w: &mut Window| {
+        w.harness.event(Event::Key {
+            key: Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: NONE,
+        });
+        w.harness.step();
+    };
+    press(&mut w);
+    w.until("paused", |w| w.state() == PlayState::Paused);
+    for _ in 0..5 {
+        press(&mut w);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(w.state(), PlayState::Paused);
+    }
+}
+
+#[test]
+fn a_playlist_is_saved_even_if_the_program_ends_while_files_are_read() {
+    let dir = std::env::temp_dir().join(format!("rustbeef-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut controller = Controller::new(Player::silent(), None);
+    controller.add(songs(), None);
+    let background = Background::start(controller, egui::Context::default(), true);
+    background.send(Job::Add {
+        paths: vec![fixtures().join("full.flac"); 2000],
+        play: false,
+    });
+    let list = dir.join("list.m3u8");
+    background.send(Job::Save(list.clone()));
+    background.send(Job::Save(dir.join("no/such/folder.m3u8")));
+    background.finish_saving();
+    assert!(background.is_busy());
+    let text = std::fs::read_to_string(list);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(text.unwrap().contains("Low Tide"));
+    assert_eq!(background.problems().len(), 1);
 }
