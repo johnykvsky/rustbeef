@@ -18,7 +18,7 @@ env:
 
 jobs:
   check:
-    name: Clippy and tests
+    name: Format, clippy and tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -32,13 +32,13 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Formatting and clippy
+        run: make lint
 
       - name: Tests
         run: cargo test --workspace --locked
@@ -67,20 +67,17 @@ jobs:
         run: cargo check --workspace --locked
 
   audit:
-    name: Formatting and known vulnerabilities
+    name: Known vulnerabilities
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup toolchain install stable --profile minimal
           rustup default stable
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Formatting
-        run: cargo fmt --all --check
 
       # dependencies with security advisories (https://rustsec.org)
       - name: Known vulnerabilities

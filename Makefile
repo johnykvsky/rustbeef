@@ -17,11 +17,14 @@ define not_root_home
 		echo "as root, give PREFIX: sudo make $@ PREFIX=/usr/local (or run make $@ without sudo)"; exit 1; fi
 endef
 
-# Tells the desktop about the new menu entry. Packagers do this themselves.
+# Tells the desktop about the new menu entry. Packagers do this themselves. An icon cache
+# is only updated if there is one: a new one would hide icons added later.
 define refresh_menu
 	@if [ -z "$(DESTDIR)" ]; then \
 		update-desktop-database -q "$(PREFIX)/share/applications" 2>/dev/null || true; \
-		gtk-update-icon-cache -q -t -f "$(PREFIX)/share/icons/hicolor" 2>/dev/null || true; fi
+		if [ -f "$(PREFIX)/share/icons/hicolor/icon-theme.cache" ]; then \
+			gtk-update-icon-cache -q -t -f "$(PREFIX)/share/icons/hicolor"; fi; \
+		touch "$(PREFIX)/share/icons/hicolor" 2>/dev/null || true; fi
 endef
 
 .PHONY: help build release debug run test check lint fmt fixtures screenshots install uninstall clean
